@@ -11,7 +11,7 @@ from core.process_memory import begin_scan, check_scan_memory, ScanMemoryLimitEx
 from gui.theme import ThemeManager
 from gui.utils.viewer import ALL_VIEWERS
 from gui.utils.character_scan import CharacterScanWorker
-from gui.utils.file_list_theme import apply_file_list_theme, tree_icons
+from gui.utils.file_list_theme import BranchArrowTree, apply_file_list_theme, tree_icons
 from gui.utils.character_tree_index import CharacterTreeIndex
 
 PATH_ROLE = QtCore.Qt.ItemDataRole.UserRole
@@ -67,7 +67,7 @@ class CharacterFoldersWindow(QtWidgets.QWidget):
         self.show_missing.setToolTip("Metadata paths absent from the loaded archive.")
         row.addWidget(self.show_missing)
         layout.addLayout(row)
-        self.tree = QtWidgets.QTreeWidget()
+        self.tree = BranchArrowTree()  # its own expand arrows (the theme hides Qt's)
         self._folder_icon, self._file_icon = tree_icons(self.tree)
         self.tree.setColumnCount(2)
         self.tree.setHeaderHidden(True)

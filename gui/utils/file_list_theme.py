@@ -85,3 +85,32 @@ def tree_icons(widget) -> tuple[QtGui.QIcon, QtGui.QIcon]:
         style.standardIcon(QtWidgets.QStyle.StandardPixmap.SP_DirIcon),
         style.standardIcon(QtWidgets.QStyle.StandardPixmap.SP_FileIcon),
     )
+
+
+class BranchArrowTree(QtWidgets.QTreeWidget):
+    """
+    A tree that draws its own expand arrows (> shut, v open). The file-list theme gives the branch area a background,
+    and Qt then leaves out its native arrows; these follow the theme's text colour instead.
+    """
+
+    def drawBranches(self, painter, rect, index):
+        super().drawBranches(painter, rect, index)
+        item = self.itemFromIndex(index)
+        shown = QtWidgets.QTreeWidgetItem.ChildIndicatorPolicy.ShowIndicator
+        if item is None or not (item.childCount() or item.childIndicatorPolicy() == shown):
+            return
+        indent = self.indentation()
+        middle = QtCore.QRectF(rect.right() - indent + 1, rect.top(), indent, rect.height()).center()
+        size = max(2.5, min(indent, rect.height()) * 0.18)
+        if self.isExpanded(index):
+            points = [(-size, -size / 2), (0.0, size / 2), (size, -size / 2)]
+        else:
+            points = [(-size / 2, -size), (size / 2, 0.0), (-size / 2, size)]
+        colour = self.palette().color(QtGui.QPalette.ColorRole.Text)
+        colour.setAlpha(170)
+        painter.save()
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        painter.setPen(QtGui.QPen(colour, 1.5, QtCore.Qt.PenStyle.SolidLine, QtCore.Qt.PenCapStyle.RoundCap))
+        painter.drawPolyline(QtGui.QPolygonF([middle + QtCore.QPointF(x, y) for x, y in points]))
+        painter.restore()
+

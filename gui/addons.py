@@ -48,6 +48,7 @@ def install(app: QtWidgets.QApplication) -> None:
         audio_page,
         characters_items,
         characters_page,
+        folder_view,
         scene_viewer,
         stages_page,
     )
@@ -64,6 +65,7 @@ def install(app: QtWidgets.QApplication) -> None:
         ("the Audio category", lambda: wwise_audio.install_category(app)),
         ("the Audio page", lambda: audio_page.install(app)),
         ("the sound bank labels", lambda: wwise_names.install(app)),  # numbered .wem sounds show their bank
+        ("the file list as folders", lambda: folder_view.install(app)),
     ):
         try:
             step()
