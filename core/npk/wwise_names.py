@@ -263,8 +263,8 @@ def install(app=None) -> bool:
             return labelled(value)
         return value
 
-    def get_filename(self, index):
-        name = original_name(self, index)
+    def get_filename(self, index, *args, **kwargs):
+        name = original_name(self, index, *args, **kwargs)  # invalidate_cache=True when the list refreshes
         return labelled(name) if getattr(self, "_search_labels", False) and isinstance(name, str) else name
 
     def apply_filter(self, *args, **kwargs):
