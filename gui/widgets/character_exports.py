@@ -115,7 +115,11 @@ def start_export(parent, kind: str, default_name: str, build) -> None:
         if settings is not None:
             settings.set(SETTING_EXPORT_FOLDER, target, True)
     else:
-        label = "glTF Binary (*.glb)" if kind == "glb" else "Polygon Model eXtended (*.pmx)"
+        label = {
+            "glb": "glTF Binary (*.glb)",
+            "fbx": "FBX (*.fbx)",
+            "obj": "Wavefront OBJ (*.obj)",
+        }.get(kind, "Polygon Model eXtended (*.pmx)")
         target, _ = QtWidgets.QFileDialog.getSaveFileName(
             parent, f"Export as {kind.upper()}", os.path.join(folder or "", f"{name}.{kind}"), label
         )
@@ -191,6 +195,8 @@ def start_export(parent, kind: str, default_name: str, build) -> None:
             _emit(job_id, "progress", f"Writing {os.path.basename(target)}…", len(items), len(items))
             if kind == "glb":
                 written = model_export.write_glb(items, target)
+            elif kind == "fbx":
+                written = model_export.write_fbx(items, target)
             elif kind == "vmd":
                 from core.mesh_converter import vmd_export
 
@@ -357,7 +363,7 @@ def export_character_selection(main_window, kind: str) -> None:
     start_export(main_window, kind, default, build)
 
 
-EACH_FORMATS = (("GLB", "glb"), ("PMX", "pmx"), ("OBJ", "obj"))
+EACH_FORMATS = (("GLB", "glb"), ("PMX", "pmx"), ("FBX", "fbx"), ("OBJ", "obj"))
 
 
 def textured_model(loader, path, metadata_files=()):
@@ -582,7 +588,7 @@ def export_character_meshes_each(
         game = game_root_for(archive.file_path) if getattr(archive, "file_path", None) else None
         options = read_options_for(archive)
         index = PackIndex(game, options) if game else None
-        base_writer = {"glb": model_export.write_glb, "pmx": model_export.write_pmx, "obj": model_export.write_obj}[fmt]
+        base_writer = model_export.WRITERS[fmt]
         job_paths: list[str] = []
 
         def writer(items_to_write, target_path):

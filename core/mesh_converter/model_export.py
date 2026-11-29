@@ -1,4 +1,4 @@
-"""Combine several NeoX meshes into one GLB or PMX.
+"""Combine several NeoX meshes into one GLB, PMX, FBX or OBJ.
 
 Each item is a dict: name, mesh (MeshData), an optional 4x4 placement matrix, and parts (one per sub-mesh:
 material, texture, image, alpha mode, cutoff).
@@ -451,6 +451,71 @@ def write_pmx(items: list[dict], target, bone_names: list[str] | None = None, tr
     return target
 
 
+def _baked_clips(items: list[dict], mesh) -> dict | None:
+    """
+    The items' clips sampled on one timeline (the first clip's frame rate, as long as the longest) for the FBX
+    writer: name, rate and worlds ({merged bone: (frames, 4, 4) NeoX column-vector model matrices}).
+    """
+    clips = [(number, item) for number, item in enumerate(items) if item.get("animation") is not None]
+    if not clips:
+        return None
+    first = clips[0][1]["animation"]
+    rate = float(getattr(first, "frame_rate", None) or 30.0)  # the wrappers (sequences, props) have a duration only
+    frames = int(round(max(float(getattr(item["animation"], "duration", 0.0) or 0.0) for _n, item in clips) * rate)) + 1
+    times = np.arange(frames) / rate
+    key_index = {key: i for i, key in enumerate(mesh.joint_keys)}
+    worlds = {}
+    for number, item in clips:
+        clip = item["animation"]
+        place = np.asarray(item.get("matrix") if item.get("matrix") is not None else np.eye(4), float)
+        poses = np.array([clip.world_matrices(t, place) for t in times])  # (frames, bones, 4, 4)
+        for column, name in enumerate(clip.bone_names):
+            joint = key_index.get((number, name), key_index.get((None, name)))
+            if joint is not None and joint not in worlds:
+                worlds[joint] = poses[:, column]
+    return {"name": getattr(first, "name", None) or "Take 001", "rate": rate, "worlds": worlds} if worlds else None
+
+
+def write_fbx(items: list[dict], target, animations: bool = True) -> Path:
+    """
+    Binary FBX: one model and material per part, all skinned to the shared skeleton in its bind pose, PNG textures
+    in <stem>_textures. NeoX mirrored on X as in the GLB, scaled to metres (see formats/fbx.py). Items carrying an
+    'animation' (neox_anim.Clip) add it as the file's take, every frame keyed.
+    """
+    from core.mesh_converter.formats import fbx as fbx_format
+
+    clips = {id(item["animation"]) for item in items if item.get("animation") is not None} if animations else set()
+    # Objects playing their own clips keep their own skeletons; a character's parts share one (and its clip)
+    mesh, materials = merge(items, separate_skeletons=len(clips) > 1)
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    names = _texture_names(materials)
+    folder = target.parent / f"{target.stem}_textures"
+    written = {}
+    fbx_materials = []
+    for material in materials:
+        image = material.get("image")
+        texture = None
+        if image is not None:
+            if id(image) not in written:
+                folder.mkdir(exist_ok=True)
+                image.save(folder / f"{names[id(image)]}.png")
+                written[id(image)] = f"{folder.name}/{names[id(image)]}.png"
+            texture = written[id(image)]
+        fbx_materials.append(
+            {
+                "part_name": material["part_name"],
+                "name": material["name"],
+                "texture": texture,
+                "texture_path": str((target.parent / texture).resolve()) if texture else None,
+                "alpha": material.get("alpha", "OPAQUE"),
+            }
+        )
+    animation = _baked_clips(items, mesh) if clips else None
+    target.write_bytes(fbx_format.convert_scene(mesh, fbx_materials, animation=animation))
+    return target
+
+
 def write_obj(items: list[dict], target) -> Path:
     """
     Static OBJ + MTL (no rig), one group and material per part, PNG textures in <stem>_textures.
@@ -492,3 +557,6 @@ def write_obj(items: list[dict], target) -> Path:
     (target.parent / f"{target.stem}.mtl").write_text("\n".join(mtl) + "\n", encoding="utf-8")
     target.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return target
+
+
+WRITERS = {"glb": write_glb, "pmx": write_pmx, "fbx": write_fbx, "obj": write_obj}  # format -> writer

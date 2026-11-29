@@ -204,6 +204,7 @@ class SceneViewerWindow(QtWidgets.QMainWindow):
         export_menu.setToolTipsVisible(True)
         export_menu.addAction("GLB…").triggered.connect(lambda _checked=False: self.export_scene("glb"))
         export_menu.addAction("PMX…").triggered.connect(lambda _checked=False: self.export_scene("pmx"))
+        export_menu.addAction("FBX…").triggered.connect(lambda _checked=False: self.export_scene("fbx"))
         if SHOW_VMD_EXPORT:
             vmd = export_menu.addAction("Animations (PMX + VMD)…")
             vmd.setToolTip("Each animated object as its own .pmx with textures plus a .vmd of its loop, for MMD.")

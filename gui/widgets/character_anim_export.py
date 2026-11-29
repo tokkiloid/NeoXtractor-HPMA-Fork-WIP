@@ -1,8 +1,8 @@
 """
-The "Export character animations (VMD / GLB)…" dialog, opened from the right-click menu in Animations. Pick the
+The "Export character animations (VMD / GLB / FBX)…" dialog, opened from the right-click menu in Animations. Pick the
 male or female character, search and select clips, then save each one as a VMD motion (for the character PMX
-files this app exports, with MMD bone names) or as a GLB, either on the bare armature or on the default
-character model.
+files this app exports, with MMD bone names) or as a GLB or FBX, either on the bare armature or on the
+default character model.
 """
 
 from __future__ import annotations
@@ -17,6 +17,8 @@ FORMATS = [
     ("vmd", "VMD motion (for the PMX models exported from this app)"),
     ("glb", "GLB, armature only"),
     ("glb_character", "GLB on the default character model"),
+    ("fbx", "FBX, armature only"),
+    ("fbx_character", "FBX on the default character model"),
 ]
 SETTING_FORMAT = "character_anim.format"
 _INDEXES: dict[str, object] = {}
@@ -206,7 +208,7 @@ class AnimationExportDialog(QtWidgets.QDialog):
 
 
 def export_animations(main_window, game, sex: str, names: list[str], fmt: str, options=None, props=()) -> None:
-    """Animations of the player character as VMD or GLB; props: pieces keyed in a single VMD."""
+    """Animations of the player character as VMD, GLB or FBX; props: pieces keyed in a single VMD."""
     from gui.widgets.character_exports import start_export
 
     def build(progress, cancelled, report, target):
@@ -251,13 +253,10 @@ def export_animations(main_window, game, sex: str, names: list[str], fmt: str, o
                     _path, scales = ca.write_vmd(clip, skeleton, out + ".vmd", props if len(names) == 1 else ())
                     scaled += scales
                 else:
-                    ca.write_glb(
-                        read_model,
-                        clip,
-                        sex,
-                        out + ("_character.glb" if fmt == "glb_character" else ".glb"),
-                        fmt == "glb_character",
-                    )
+                    kind = fmt.split("_")[0]  # glb or fbx
+                    character = fmt.endswith("_character")
+                    writer = ca.write_fbx if kind == "fbx" else ca.write_glb
+                    writer(read_model, clip, sex, out + ("_character." if character else ".") + kind, character)
             except Exception as exc:
                 report.append(f"{name}: {exc}")
                 continue
@@ -275,10 +274,10 @@ def export_animations(main_window, game, sex: str, names: list[str], fmt: str, o
             )
         if not done:
             raise ValueError("No animation could be exported." + ("\n" + "\n".join(report[:5]) if report else ""))
-        kind = "VMD" if fmt == "vmd" else "GLB"
-        return f"{done} {kind} file(s) in {target}"
+        kind = fmt.split("_")[0]
+        return f"{done} {kind.upper()} file(s) in {target}"
 
-    start_export(main_window, "each:vmd" if fmt == "vmd" else "each:glb", "animations", build)
+    start_export(main_window, f"each:{fmt.split('_')[0]}", "animations", build)
 
 
 def open_dialog(main_window) -> None:

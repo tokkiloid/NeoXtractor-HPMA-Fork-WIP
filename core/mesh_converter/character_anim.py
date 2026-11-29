@@ -131,5 +131,14 @@ def write_glb(read_model, clip, sex: str, target, with_character: bool) -> Path:
     return model_export.write_glb([{"name": clip.name, "mesh": mesh, "parts": parts, "animation": clip}], target)
 
 
+def write_fbx(read_model, clip, sex: str, target, with_character: bool) -> Path:
+    """<target>.fbx: the clip as the take of the full armature or of the default character."""
+    model = read_model(RIGS[sex]["character" if with_character else "armature"])
+    if model is None:
+        raise FileNotFoundError(RIGS[sex]["character" if with_character else "armature"])
+    mesh, parts = model
+    return model_export.write_fbx([{"name": clip.name, "mesh": mesh, "parts": parts, "animation": clip}], target)
+
+
 def safe_name(name: str) -> str:
     return re.sub(r'[<>:"/\\|?*\s]+', "_", name).strip("._") or "animation"

@@ -37,6 +37,9 @@ The branch starts from NeoXtractor commit `e9b3cdb` (19 April 2026) and adds the
   sound for HPMA), and the build setup: `main.spec` (packs the audio decoder's data), `.python-version` and
   `.github/workflows/build.yml` (any Python 3.13, Linux builds on Ubuntu 24.04).
 - Taken unchanged from NeoXtractor's main branch: `core/wem/` and `gui/widgets/viewers/bnk_viewer.py`.
+- Taken from NeoXtractor's main branch and modified: `core/mesh_converter/formats/fbx.py` (the binary FBX
+  export by jaylac23, commit `cbb4d02`), changed to write this branch's mesh data and several pieces at once,
+  each with its own material and texture, on one skeleton.
 - New: the Main Character Creator (`gui/widgets/face_makeup_*`, `core/npk/face_makeup.py`, `hair_dye.py`,
   `accessory_sockets.py`, `game_tables.py`), character and animation exports (`core/mesh_converter/*`,
   `gui/widgets/character_*`), the Animations, Stages and Scene Viewer pages, item names in the Characters

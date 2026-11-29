@@ -4,6 +4,7 @@ from core.mesh_loader import MeshData
 
 from .formats import (
     ascii as mesh_ascii,
+    fbx,
     gltf,
     iqe,
     obj,
@@ -11,7 +12,7 @@ from .formats import (
     smd
 )
 
-FORMATS = [mesh_ascii, gltf, iqe, obj, pmx, smd]
+FORMATS = [mesh_ascii, fbx, gltf, iqe, obj, pmx, smd]
 
 def convert_mesh(mesh: MeshData, target_format: type, **kwargs) -> bytes:
     """
@@ -31,6 +32,7 @@ __all__ = [
     'convert_mesh',
     'FORMATS',
     'mesh_ascii',
+    'fbx',
     'gltf',
     'iqe',
     'obj',
