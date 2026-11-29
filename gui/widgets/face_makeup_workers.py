@@ -199,6 +199,7 @@ def _load_part_worker(library, path, texture, sockets, signals, sex=None, key=No
     try:
         items, error = load_wardrobe_items(library, path, report, texture, sockets, sex), ""
     except Exception as exc:
+        get_logger().exception("Character creator: loading %s failed", path)  # the traceback, in the console
         items, error = None, str(exc)
     try:
         signals.part.emit(key or choice_key(path, texture), items, error)
@@ -273,8 +274,30 @@ def _bake_worker(generation, library, folder, sex, look, side, face_texture, hai
         pass
 
 
+def _pose_animation(library, sex: str, pose, body_paths: list[str], report: list):
+    """
+    The playing pose as a clip for the FBX, or None. In body size II it is played in that body on the size I
+    pieces, as the creator's 3D view (and the game) does.
+    """
+    if not pose or not pose[0]:
+        return None
+    try:
+        clip = load_pose_clip(library, sex, pose[0])
+    except Exception as exc:
+        report.append(f"The pose {pose[0]} could not be read, so the FBX has no animation: {exc}")
+        return None
+    from gui.widgets.character_exports import body_size_adult
+
+    if clip is None or not body_size_adult():
+        return clip
+    from core.mesh_converter import body_size
+
+    deformer, _source = body_size.deformer_for(lambda p: (library.index.read(p) or (None,))[0], body_paths, report)
+    return deformer.posed(clip) if deformer is not None else clip
+
+
 def export_face(
-    main_window,
+    parent,
     game,
     library,
     folder,
@@ -294,7 +317,8 @@ def export_face(
 ):
     """
     Write <output>/model.<fmt>: face (+ eyes, lashes, eyebrows) with the makeup baked in.
-    pose: (clip, wand shown, prop ids, prop files) of the playing pose, whose props come along as they are shown.
+    pose: (clip, wand shown, prop ids, prop files) of the playing pose, whose props come along as they are shown;
+    an FBX also carries the pose itself as its animation.
     """
     from gui.widgets.character_exports import start_export
 
@@ -303,7 +327,7 @@ def export_face(
     def build(progress, cancelled, report, target):
         from core.mesh_converter import model_export
 
-        writer = {"glb": model_export.write_glb, "pmx": model_export.write_pmx, "obj": model_export.write_obj}[fmt]
+        writer = model_export.WRITERS[fmt]
         items = load_face_items(library, mesh_paths, files, shape_path, report, progress, cancelled)
         progress("Baking the makeup…", len(mesh_paths), len(mesh_paths) + 2)
         notes: list[str] = []
@@ -358,13 +382,16 @@ def export_face(
             c[0] for c in choices if "\\clothes\\" in c[0].lower()
         ]
         output = apply_bind_offsets(library, output, worn)
-        output = with_body_size(
-            library.index, output, [c[0] for c in choices] + [os.path.join(folder, face + ".mesh")], report
-        )
+        body_paths = [c[0] for c in choices] + [os.path.join(folder, face + ".mesh")]
+        clip = _pose_animation(library, sex, pose, body_paths, report) if fmt == "fbx" else None
+        if clip is None:
+            output = with_body_size(library.index, output, body_paths, report)
+        else:  # the pose's own body size (see _pose_animation): the pieces stay as they are
+            output = [dict(item, animation=clip) if item["mesh"].has_bones else item for item in output]
         hidden_names = set(hidden)  # pieces hidden in the creator's Layers box
         output = [item for item in output if item.get("name") not in hidden_names]
         progress(f"Writing model.{fmt}", len(mesh_paths) + 1, len(mesh_paths) + 2)
         written = writer(output, os.path.join(target, f"model.{fmt}"))
         return f"{written}"
 
-    start_export(main_window, f"each:{fmt}", f"{face}_makeup", build)
+    start_export(parent, f"each:{fmt}", f"{face}_makeup", build)

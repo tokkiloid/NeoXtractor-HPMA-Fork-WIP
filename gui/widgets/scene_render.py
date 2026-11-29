@@ -372,10 +372,11 @@ class SceneRenderWidget(QtWidgets.QRhiWidget, CameraController):
 
     def scene_bounds(self, objects=None):
         objects = [o for o in (objects or self.objects) if o.visible]
+        objects = [o for o in objects if getattr(o, "frame", True)] or objects  # frame=False: left out of F
         if not objects:
             return None
-        if len(objects) > 4:
-            # Sky domes and background cards dwarf a stage; frame the rest
+        if len(objects) > 20:
+            # Sky domes and background cards dwarf a stage; frame the rest (not a character: its outfit is its largest)
             sizes = np.array([float(np.linalg.norm(o.bounds[1] - o.bounds[0])) for o in objects])
             limit = 4.0 * float(np.percentile(sizes, 75))
             kept = [o for o, size in zip(objects, sizes) if size <= limit]

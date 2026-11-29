@@ -1214,6 +1214,7 @@ def load_wardrobe_items(library, path, report, texture=None, sockets=(), sex=Non
     A wardrobe piece as export items; an outfit brings the body piece it is worn with (<outfit>_body.gim) and
     the pieces its dress row hangs on sockets (sockets: the wardrobe entry's attachment ids). sex: the wearer's,
     whose rig the socketed pieces hang on (brooches live in the girl folder for both sexes); by default the file's.
+    A ("flip",) entry in sockets hangs an earring or brooch on the other side, as the game's flip button does.
     """
     import xml.etree.ElementTree as ET
     from core.npk.stage_export import StageLoader
@@ -1250,7 +1251,8 @@ def load_wardrobe_items(library, path, report, texture=None, sockets=(), sex=Non
 
     sockets = for_library(library)
     sex = sex or ("female" if "\\girl\\" in path.lower() else "male")
-    return _on_the_head(sockets, sockets.attach(items, path, sex, report), path, sex)
+    placed = sockets.attach(items, path, sex, report, flip="flip" in special)
+    return _on_the_head(sockets, placed, path, sex)
 
 
 def _body_piece(library, path, texture=None) -> str | None:

@@ -123,7 +123,7 @@ def pick_model(group: Group) -> str | None:
 
 
 def bone_key(name: str) -> str:
-    return name.strip().replace(" ", "_").lower()
+    return name.strip().replace(" ", "_").strip("_").lower()  # "bip001 head " loads as bip001_head_ from a mesh
 
 
 def read_animation_data(read, folder: str, name: str) -> tuple[str, bytes]:

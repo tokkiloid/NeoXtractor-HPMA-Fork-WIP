@@ -56,6 +56,8 @@ from gui.widgets.face_makeup_widgets import (  # noqa: F401
     POSE_ROLE,
     SORT_ROLE,
     TAGS_ROLE,
+    TAB_SPARK,
+    TILE,
     _AllTiles,
     _DragScroll,
     _FilterButton,
@@ -71,8 +73,11 @@ from gui.widgets.face_makeup_widgets import (  # noqa: F401
     _LayerPanel,
     _HidePopup,
     _Backdrop,
+    _BodySizeButton,
     _ItemTitle,
+    _EmptyNote,
     _SwatchPopup,
+    _TabSparkles,
     _Tiles,
     _sprite,
 )
@@ -263,12 +268,13 @@ class FaceMakeupDialog(QtWidgets.QDialog):
         export.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
         export_menu = QtWidgets.QMenu(export)
         export_menu.setObjectName("creatorPopover")
-        for label, fmt in (("GLB…", "glb"), ("PMX…", "pmx"), ("OBJ…", "obj")):
+        for label, fmt in (("GLB…", "glb"), ("PMX…", "pmx"), ("FBX…", "fbx"), ("OBJ…", "obj")):
             export_menu.addAction(label).triggered.connect(lambda _checked=False, fmt=fmt: self._export(fmt))
         export_menu.addSection("Pose")
         for label, fmt, tip in (
             ("Pose as VMD…", "vmd", "The chosen pose as an MMD motion for the PMX this exports."),
             ("Pose as GLB…", "glb_character", "The chosen pose on the game's default character, as GLB."),
+            ("Pose as FBX…", "fbx_character", "The chosen pose on the game's default character, as FBX."),
         ):
             action = export_menu.addAction(label)
             action.setToolTip(tip)
@@ -299,9 +305,10 @@ class FaceMakeupDialog(QtWidgets.QDialog):
         self.export_buttons = [add_scene, save, export]
         for button in self.export_buttons:
             button.setEnabled(False)
+        self.flipped: set[str] = set()  # mesh paths of the earrings and brooches worn on the other side
+        self.sprites: dict[str, QtGui.QPixmap] = {}  # the game's UI sprites, filled once they load
 
         # Body: icon rail | item list | stage (3D view or texture, with floating buttons)
-        self.sprites: dict[str, QtGui.QPixmap] = {}
         body = QtWidgets.QHBoxLayout()
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
@@ -361,6 +368,7 @@ class FaceMakeupDialog(QtWidgets.QDialog):
         scroll.setWidget(self.pages)
         panel_layout.addWidget(scroll, 1)
         self.panel_scroll = scroll
+        self.empty_note = _EmptyNote(self.sprites, scroll)  # the game's crest when nothing is left to show
         # The game's Filter under the list: it opens the Rarity / Trait checklists in the list's place
         self.filter_panel = _FilterPanel(self.sprites)
         self.filter_panel.changed.connect(self._item_filter_changed)
@@ -392,7 +400,7 @@ class FaceMakeupDialog(QtWidgets.QDialog):
         self.filter_button.toggled.connect(self._toggle_filter_panel)
         # As in the game: "Filtered" and an X to clear it while the Filter hides something, then the sort button
         self.filter_reset = _RoundButton("Clear the filter", self.sprites, 36, sprite="icon_shejiao_guanbi", text="×")
-        self.filter_reset.backdrop = "pic_duijue_gouxuandiban"
+        self.filter_reset.backdrop = "pic_duijue_gouxuandiban"  # the darkened disc under the gold X
         self.filter_reset.clicked.connect(self.filter_panel.reset)
         self.filter_reset.hide()
         self.rare_first = True  # Mythic first
@@ -456,7 +464,7 @@ class FaceMakeupDialog(QtWidgets.QDialog):
             "bag": "icon_beibao_01",
             "wand": "icon_yimaojian_huanmozhang",
             "owl": "icon_yimaojian_huanmaotouying",
-            "pet": "icon_shenqidongwu",
+            "pet": "pic_shenqidongwu",
         }
 
         def ward(kind):
@@ -581,6 +589,7 @@ class FaceMakeupDialog(QtWidgets.QDialog):
                         section.setVisible(i == index)
                     self.panel_scroll.verticalScrollBar().setValue(0)
                     self._update_title()
+                    QtCore.QTimer.singleShot(0, self._pop_lists)
 
                 slot_bar.currentChanged.connect(pick_slot)
                 pick_slot(0)
@@ -616,6 +625,7 @@ class FaceMakeupDialog(QtWidgets.QDialog):
         self.rail_glow.setScaledContents(True)
         self.rail_glow.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.rail_glow.hide()
+        self.rail_sparkles = _TabSparkles(self.rail_buttons)  # the game's dots drifting over the picked tab
 
         # Floating over the stage: round buttons (hair dye, body size), the item's name, view controls, notes
         # Female / Male, drawn like the 3D / Texture switch: the face presets and every list follow it
@@ -658,18 +668,12 @@ class FaceMakeupDialog(QtWidgets.QDialog):
             button.hide()
             self.preset_buttons.addButton(button, number)
         self.preset_buttons.idClicked.connect(self._pick_hair_preset)
-        self.size_buttons = QtWidgets.QButtonGroup(self)
-        size_widgets = []
-        for number, tip in enumerate(("Body size I (as modelled)", "Body size II (grown-up)")):
-            button = _RoundButton(tip, self.sprites, sprite="pic_tixing_xuanzhong", text="I" * (number + 1))
-            button.badge = "I" * (number + 1)
-            button.setCheckable(True)
-            self.size_buttons.addButton(button, number)
-            size_widgets.append(button)
-        self.size_buttons.idClicked.connect(self._size_clicked)
+        # The game's body size switch sits beside the outfit's name (placed in _layout_overlays)
+        self.size_button = _BodySizeButton(self.sprites, self.stage)
+        self.size_button.clicked.connect(lambda: self._size_clicked(0 if self.size_button.number == 2 else 1))
+        self.size_button.hide()
         self.dye_widgets = [self.dye_original] + self.dye_buttons + [self.dye_add]
-        self.size_widgets = size_widgets
-        for widget in self.dye_widgets + self.preset_buttons.buttons() + self.size_widgets:
+        for widget in self.dye_widgets + self.preset_buttons.buttons():
             side.addWidget(widget)
         for combo in (self.hair, self.hair_color1, self.hair_color2):
             combo.currentIndexChanged.connect(self._update_dye_buttons)
@@ -716,6 +720,22 @@ class FaceMakeupDialog(QtWidgets.QDialog):
                 button.backdrop = "btn_mfxj_diban"
             button.clicked.connect(slot)
             controls.addWidget(button)
+        # The game's flip buttons, bottom right: the worn earring or brooch on the other side (when it can flip)
+        self.flip_controls = QtWidgets.QWidget(self.stage)
+        self.flip_controls.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground)
+        flips = QtWidgets.QHBoxLayout(self.flip_controls)
+        flips.setContentsMargins(0, 0, 0, 0)
+        flips.setSpacing(8)
+        self.flip_buttons = {}
+        for kind, tip, sprite in self.FLIPPABLE:
+            button = _RoundButton(tip, self.sprites, 60, sprite=sprite, text="\u21c4")
+            button.backdrop = "btn_mfxj_diban"
+            button.path = None
+            button.clicked.connect(lambda _checked=False, button=button: self._flip(button.path))
+            button.hide()
+            flips.addWidget(button)
+            self.flip_buttons[kind] = button
+        self.flip_controls.hide()
 
         self.hidden_slots: set[str] = set()  # worn pieces the Hide popup takes off the character
         self.hide_popup = _HidePopup(self.sprites, self)
@@ -729,7 +749,7 @@ class FaceMakeupDialog(QtWidgets.QDialog):
         self.notes.setWordWrap(True)
         self.notes.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self._panels_hidden = False
-        self._update_size_buttons()
+        self._update_size_button()
 
         self.face_items = None  # (key, items) of the loaded face meshes
         self.dressed = None  # the last bake for the 3D view
@@ -805,10 +825,16 @@ class FaceMakeupDialog(QtWidgets.QDialog):
         self.action_bar.move(rect.width() - self.action_bar.width() - 12, rect.height() - self.action_bar.height() - 12)
         self.view_controls.adjustSize()
         self.view_controls.move(12, rect.height() - self.view_controls.height() - 10)
+        self.flip_controls.adjustSize()
+        self.flip_controls.move(
+            self.action_bar.geometry().left() - self.flip_controls.width() - 12,
+            rect.height() - self.flip_controls.height() - 10,
+        )
         # the 3D / Texture switch at the bottom, in the middle (just above when the bottom row is too narrow)
         self.view_bar.adjustSize()
         left_edge = self.view_controls.geometry().right() + 16
-        right_edge = self.action_bar.geometry().left() - 16
+        right_of = self.flip_controls if self.flip_controls.isVisibleTo(self.stage) else self.action_bar
+        right_edge = right_of.geometry().left() - 16
         x = max(left_edge, min((rect.width() - self.view_bar.width()) // 2, right_edge - self.view_bar.width()))
         if right_edge - left_edge >= self.view_bar.width():
             y = rect.height() - self.view_bar.height() - 12
@@ -821,6 +847,10 @@ class FaceMakeupDialog(QtWidgets.QDialog):
         self.item_title.resize(title_width, self.item_title.fit(title_width))
         self.item_title.move(rect.width() - self.item_title.width() - 16, 16)
         self.item_title.setVisible(self.tabs.currentIndex() == 0 and bool(self.item_title.text()))
+        # the body size switch: left of the name, on the Clothes list only (as in the game)
+        key = self.categories[max(0, self.pages.currentIndex())]["key"] if getattr(self, "categories", None) else ""
+        self.size_button.setVisible(self.item_title.isVisible() and key == "clothes" and not self._panels_hidden)
+        self.size_button.move(self.item_title.x() - self.size_button.width() - 6, self.item_title.y() + 14)  # by line 1
         if hasattr(self, "layers"):
             top = self.item_title.geometry().bottom() + 12 if self.item_title.isVisible() else 16
             room = max(60, self.action_bar.geometry().top() - 12 - top)
@@ -846,7 +876,9 @@ class FaceMakeupDialog(QtWidgets.QDialog):
             self.side_column,
             self.sex_bar,
             self.item_title,
+            self.size_button,
             self.view_controls,
+            self.flip_controls,
             self.notes,
             self.view_bar,
             self.action_bar,
@@ -893,15 +925,44 @@ class FaceMakeupDialog(QtWidgets.QDialog):
         key = category["key"]
         for widget in self.dye_widgets:
             widget.setVisible(key == "hair")
-        for widget in self.size_widgets:
-            widget.setVisible(key in dict(WARDROBE) or key == "all")
-        self.side_column.setVisible(not self._panels_hidden and (key in ("hair", "all") or key in dict(WARDROBE)))
+        self.side_column.setVisible(not self._panels_hidden and key == "hair")  # the hair dye
         self.skin_column.setVisible(not self._panels_hidden and key == "face")
         self.sex_bar.setVisible(not self._panels_hidden)
         self._update_dye_buttons()
         self._update_title()
         self._layout_overlays()
         QtCore.QTimer.singleShot(0, self._show_preview)
+        QtCore.QTimer.singleShot(0, self._pop_lists)
+
+    def _pop_lists(self):
+        """The shown list's tiles pop in, as the game's do when a list opens (or its Filter changes)."""
+        self._update_empty_note()
+        page = self.pages.currentWidget()
+        for tiles in page.findChildren(_Tiles) if page is not None else []:
+            if tiles.isVisible():
+                tiles.play_pop()
+
+    def queue_empty_note(self):
+        """One crest check once the event loop is free, however many lists refresh before then."""
+        if not getattr(self, "_empty_note_queued", False):
+            self._empty_note_queued = True
+            QtCore.QTimer.singleShot(0, self._queued_empty_note)
+
+    def _queued_empty_note(self):
+        self._empty_note_queued = False
+        self._update_empty_note()
+
+    def _update_empty_note(self):
+        """The crest over the list while its search or Filter leaves no item to show."""
+        if not hasattr(self, "empty_note") or not hasattr(self, "pages"):
+            return  # still being built
+        page = self.pages.currentWidget()
+        shown = [tiles for tiles in page.findChildren(_Tiles) if tiles.isVisible()] if page is not None else []
+        empty = bool(shown) and not any(tiles.has_shown_items() for tiles in shown)
+        if empty:
+            self.empty_note.top = 24 + TILE.height()  # under the first row (the "None" tile always stays)
+            self.empty_note.place()
+        self.empty_note.setVisible(empty)
 
     def _place_rail_glow(self):
         """The game's selection glow behind the checked rail button, its bright bar on the side facing the list."""
@@ -911,6 +972,7 @@ class FaceMakeupDialog(QtWidgets.QDialog):
         if glow is None or sprite is None or button is None:
             if glow is not None:
                 glow.hide()
+                self.rail_sparkles.hide()
             return
         if getattr(self, "_rail_glow_of", None) is not sprite:
             # stored with the bar along the bottom: a quarter turn puts it on the right, pointer facing the list
@@ -924,6 +986,11 @@ class FaceMakeupDialog(QtWidgets.QDialog):
         glow.setGeometry(0, rect.top() - 4, self.rail_buttons.width(), rect.height() + 8)
         glow.show()
         glow.lower()
+        spark = _sprite(self.sprites, TAB_SPARK)
+        if getattr(self, "_sparkles_of", None) is not spark:
+            self.rail_sparkles.set_texture(spark)
+            self._sparkles_of = spark
+        self.rail_sparkles.place(rect)
 
     def category_number(self, key: str) -> int:
         """The rail position of a category ("all", "face", "hair", "clothes", ...)."""
@@ -933,9 +1000,13 @@ class FaceMakeupDialog(QtWidgets.QDialog):
         page = self.pages.currentWidget()
         for tiles in page.findChildren(_Tiles) if page is not None else []:
             tiles.apply_filter(text)
+        self._update_empty_note()
 
     def _toggle_filter_panel(self, shown):
         if shown:
+            # the overlay borrows the title, search box and Filter bar: blank stand-ins keep the list where it is
+            borrowed = [self.panel_title, self.filter_bar] + ([self.search_box] if self.search_box.isVisible() else [])
+            self._filter_gaps = [gap for gap in map(self._stand_in, borrowed) if gap is not None]
             self.filter_overlay.layout().insertWidget(0, self.panel_title)
             self.filter_search_row.addWidget(self.search_box)
             self.search_box.show()
@@ -945,11 +1016,32 @@ class FaceMakeupDialog(QtWidgets.QDialog):
             self.filter_overlay.raise_()
         else:
             self.filter_overlay.hide()
+            for gap in getattr(self, "_filter_gaps", []):
+                gap.hide()
+                gap.setParent(None)  # out of its layout now, not when it is deleted
+                gap.deleteLater()
+            self._filter_gaps = []
             self.search_row.addWidget(self.search_box)
             self.search_box.setVisible(self.list_expanded)
             self.panel.layout().addWidget(self.filter_bar)
             self.panel.layout().insertWidget(0, self.panel_title)
         self._update_filter_button()
+
+    @staticmethod
+    def _stand_in(widget) -> QtWidgets.QWidget | None:
+        """An empty widget of the same size in the widget's place in its box layout (or a nested one), else None."""
+        parent = widget.parentWidget()
+        layouts = [parent.layout()] if parent is not None and parent.layout() is not None else []
+        while layouts:
+            layout = layouts.pop()
+            index = layout.indexOf(widget)
+            if index >= 0 and isinstance(layout, QtWidgets.QBoxLayout):
+                gap = QtWidgets.QWidget()
+                gap.setFixedSize(widget.size())
+                layout.insertWidget(index, gap)
+                return gap
+            layouts += [layout.itemAt(i).layout() for i in range(layout.count()) if layout.itemAt(i).layout()]
+        return None
 
     def _place_filter(self):
         """From under the title to the bottom (behind the Filter button), a bit wider than the expanded list."""
@@ -979,6 +1071,7 @@ class FaceMakeupDialog(QtWidgets.QDialog):
         for tiles in self.pages.findChildren(_Tiles):
             tiles.apply_filter(tiles._filter)
         self._update_filter_button()
+        QtCore.QTimer.singleShot(0, self._pop_lists)  # the list comes in again, as in the game
 
     def _update_filter_button(self):
         """'Filter', or 'Filtered' in gold with an X to clear it while it hides something."""
@@ -1224,10 +1317,10 @@ class FaceMakeupDialog(QtWidgets.QDialog):
         app = QtWidgets.QApplication.instance()
         return app.property("settings_manager") if app is not None else None
 
-    def _update_size_buttons(self):
+    def _update_size_button(self):
         from gui.widgets.character_exports import body_size_adult
 
-        self.size_buttons.button(1 if body_size_adult() else 0).setChecked(True)
+        self.size_button.set_number(2 if body_size_adult() else 1)
 
     def _size_clicked(self, number):
         from gui.widgets.character_exports import BODY_SIZE_SETTING
@@ -1235,7 +1328,7 @@ class FaceMakeupDialog(QtWidgets.QDialog):
         settings = self._settings()
         if settings is not None:
             settings.set(BODY_SIZE_SETTING, "adult" if number == 1 else "original", True)
-        self._update_size_buttons()
+        self._update_size_button()
         self._update_3d()
 
     def _size_deformer(self):
@@ -1284,6 +1377,8 @@ class FaceMakeupDialog(QtWidgets.QDialog):
         for name, image in sprites.items():
             self.sprites[name] = QtGui.QPixmap.fromImage(pil_to_qimage(image))
         QtCore.QTimer.singleShot(0, self._place_rail_glow)
+        for button in self.flip_buttons.values():
+            button.update()
         for number, category in enumerate(self.categories):
             pixmap = _trimmed(_sprite(self.sprites, category["sprite"]))
             button = self.category_buttons.button(number)
@@ -1587,7 +1682,8 @@ class FaceMakeupDialog(QtWidgets.QDialog):
             (
                 combo.currentData(),
                 combo.itemData(combo.currentIndex(), TEXTURE_ROLE),
-                tuple(combo.itemData(combo.currentIndex(), SOCKETS_ROLE) or ()),
+                tuple(combo.itemData(combo.currentIndex(), SOCKETS_ROLE) or ())
+                + ((("flip",),) if combo.currentData() in self.flipped else ()),
             )
             for combo in self._worn()
         ]
@@ -1606,6 +1702,9 @@ class FaceMakeupDialog(QtWidgets.QDialog):
         return hair["mesh"]
 
     def _wardrobe_changed(self, _index=None):
+        for key in self.__dict__.pop("_failed_parts", set()):  # a piece that failed to load gets another try
+            getattr(self, "part_items", {}).pop(key, None)
+        self._update_flip()
         if not self.pose.currentData():  # the outfit's own idle may have changed
             self._pose_changed()
         if self.dressed is None:
@@ -1613,6 +1712,36 @@ class FaceMakeupDialog(QtWidgets.QDialog):
             return
         self._ensure_meshes()
         self._update_3d()
+
+    FLIPPABLE = (  # slot, tip, the game's switch icon
+        ("earring", "Switch the position of earring on the other ear", "pic_ershi_qiehuan"),
+        ("brooch", "Wear brooch on the other side", "pic_xiongzhen_qiehuan"),
+    )
+
+    def _update_flip(self):
+        """A flip button for each worn earring or brooch whose game row has sockets on the other side."""
+        from core.npk.accessory_sockets import for_library
+
+        hidden = getattr(self, "hidden_slots", ())
+        for kind, button in self.flip_buttons.items():
+            combo = self.wardrobe.get(kind)
+            path = combo.currentData() if combo is not None and kind not in hidden else None
+            try:
+                offered = bool(path) and for_library(self.library).can_flip(path)
+            except Exception:
+                get_logger().debug("Could not read the flip sockets of %s", path, exc_info=True)
+                offered = False
+            button.path = path if offered else None
+            button.setVisible(offered)
+        self.flip_controls.setVisible(any(button.path for button in self.flip_buttons.values()))
+        self._layout_overlays()
+
+    def _flip(self, path: str | None):
+        """Each press puts the piece on the other side, as in the game."""
+        if not path:
+            return
+        self.flipped ^= {path}
+        self._wardrobe_changed()
 
     def _fill_poses(self, sex):
         """The poses this sex has, in rarity order like the other lists; the chosen one stays when it is offered."""
@@ -1791,7 +1920,7 @@ class FaceMakeupDialog(QtWidgets.QDialog):
         cache = self.__dict__.setdefault("part_items", {})
         loading = self.__dict__.setdefault("_loading_parts", set())
         for path, texture, sockets in self.wardrobe_choices():
-            key = self._part_key(path, texture)
+            key = self._part_key(path, texture, sockets)
             if key not in cache and key not in loading:
                 loading.add(key)
                 threading.Thread(
@@ -1800,15 +1929,18 @@ class FaceMakeupDialog(QtWidgets.QDialog):
                     args=(self.library, path, texture, sockets, self._signals, self._sex(), key),
                 ).start()
 
-    def _part_key(self, path, texture) -> str:
+    def _part_key(self, path, texture, sockets=()) -> str:
         """A loaded piece is the wearer's: socketed pieces hang on that sex's rig (shared brooches, ...)."""
-        return f"{choice_key(path, texture)}|{self._sex()}"
+        flipped = "|flip" if ("flip",) in sockets else ""
+        return f"{choice_key(path, texture)}|{self._sex()}{flipped}"
 
     def _part_loaded(self, path, items, error):
         self._loading_parts.discard(path)
         if error:
+            get_logger().warning("Character creator: could not load %s: %s", path.split("|")[0], error)
             self._set_notes(f"{ntpath.basename(path.split('|')[0])}: {error}")
             items = []
+            self.__dict__.setdefault("_failed_parts", set()).add(path)  # tried again on the next pick
         self.part_items[path] = items
         self._update_3d()
 
@@ -1820,8 +1952,8 @@ class FaceMakeupDialog(QtWidgets.QDialog):
         cache = getattr(self, "part_items", {})
         skin = sides.get(None) or sides.get("left")
         items = []
-        for path, texture, _sockets in self.wardrobe_choices():
-            key = self._part_key(path, texture)
+        for path, texture, sockets in self.wardrobe_choices():
+            key = self._part_key(path, texture, sockets)
             if key not in cache:
                 if complete:
                     return None
@@ -2017,6 +2149,8 @@ class FaceMakeupDialog(QtWidgets.QDialog):
             obj = cache.get(key)
             if obj is None:
                 obj = SceneObject(item["name"], item["mesh"])
+                # Props on sockets lie far from the hand until their clip places them: F frames the character
+                obj.frame = not item.get("attach")
                 if playing is not None:
                     obj.set_animation(playing)
                 for number, part in enumerate(obj.parts):
@@ -2230,7 +2364,7 @@ class FaceMakeupDialog(QtWidgets.QDialog):
         if not folder:
             return
         export_face(
-            self.main_window,
+            self,  # its file dialog and progress stay over the creator (on the main window they would cover it)
             self.game,
             self.library,
             folder,
@@ -2266,7 +2400,7 @@ class FaceMakeupDialog(QtWidgets.QDialog):
             pmx, vmd = write_pet_pmx_vmd(library, path, pet, target)
             return f"{pmx.name} + {vmd.name} in {target}"
 
-        start_export(self.main_window, "each:vmd", path.rsplit("\\", 1)[-1].rsplit(".", 1)[0], build)
+        start_export(self, "each:vmd", path.rsplit("\\", 1)[-1].rsplit(".", 1)[0], build)
 
     def _export_pose(self, fmt):
         """The chosen pose through the character animation export (VMD for the exported PMX, or GLB)."""
@@ -2283,7 +2417,7 @@ class FaceMakeupDialog(QtWidgets.QDialog):
 
         # Props, the owl and the pet are exported to the VMD too, if the view shows them
         props = [(o.mesh, o.clip) for o in getattr(self, "objects3d", []) if isinstance(o.clip, AttachedClip)]
-        export_animations(self.main_window, self.game, self._sex(), names, fmt, _game_options(), props)
+        export_animations(self, self.game, self._sex(), names, fmt, _game_options(), props)
 
 
 def open_dialog(main_window, folder=None) -> None:
@@ -2300,6 +2434,18 @@ def open_dialog(main_window, folder=None) -> None:
     _keep_with(main_window, dialog)
     dialog.destroyed.connect(lambda *_args, w=main_window: _release_when_all_closed(w))
     dialog.show()
+    # Opened from the main window's menu: once the menu has closed, Windows may hand the focus back to the main
+    # window, which then covers the creator. Bring it to the front again after that.
+    QtCore.QTimer.singleShot(150, lambda: _to_front(dialog))
+
+
+def _to_front(window) -> None:
+    try:
+        if window.isVisible():
+            window.raise_()
+            window.activateWindow()
+    except RuntimeError:  # closed (and deleted) already
+        pass
 
 
 def _release_when_all_closed(main_window) -> None:

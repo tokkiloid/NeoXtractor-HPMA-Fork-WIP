@@ -4,6 +4,8 @@ Character creator widgets: the game-style tile grids, round buttons, swatch popu
 
 from __future__ import annotations
 
+import random
+
 from PySide6 import QtCore, QtGui, QtWidgets
 from core.npk.game_tables import TRAITS
 
@@ -43,7 +45,8 @@ UI_SHEETS = tuple(
     "ui\\_com_image\\icon\\plist",
     "ui\\spontaneous_move_chess\\resource\\spontaneous_move_chess_guide1",
     "ui\\senior_tailor\\resource\\senior_tailor_main1",
-    "ui\\notice_panel\\resource\\custom",  # the pet button's paw
+    "ui\\fbi_skin\\resource\\fbi_skin_tasktips_room1",  # the pet button's paw
+    "ui\\echo_screen\\resource\\plist1",  # the Filtered box
 )  # the wardrobe filter's ticks and frame
 
 
@@ -67,7 +70,9 @@ UI_SPRITES = {
     "pic_fuzhuangdian_shaixuan_beibao",
     "icon_yimaojian_huanmozhang",
     "icon_yimaojian_huanmaotouying",
-    "icon_shenqidongwu",
+    "pic_shenqidongwu",
+    "pic_ershi_qiehuan",
+    "pic_xiongzhen_qiehuan",
     "pic_fuzhuangdian_shaixuan_zhanzi",
     "pic_fushi_diban",
     "pic_xuanzhong",
@@ -93,6 +98,10 @@ UI_SPRITES = {
     "bg_huixiang_pingzhidi_04",
     "pic_bg_sift",
     "pic_ktjs_gou",
+    "pic_shaixuanditiao",
+    "pic_gangqin_di_01",
+    "pic_jd_qiehuan",
+    "pic_duijiaoxiang_di1",
     "pic_duijue_gouxuandiban",
     "pic_tongyong_xialadi",
     "pic_tongyong_xialaxuanzhong01",
@@ -124,10 +133,20 @@ HALO_SCALE = 1.02 / (0.5 / HALO_CROP)  # the ring is half the sprite: sized to l
 LOOSE_SPRITES = {
     "icon_beibao_01": "image\\storeroom\\icon_beibao_01",
     "bg_huixiang_youdi": "ui\\_bigbg\\bg_huixiang_youdi",
+    "particle_button_choose_01": "ui\\com_tab_left\\resource\\vx\\particle_button_choose_01",
+    "pic_tongyong_quesheng_01": "ui\\_com_image\\quesheng\\pic_tongyong_quesheng_01",
 }
 
 
 RARITY_ROLE = QtCore.Qt.ItemDataRole.UserRole + 65  # the item's rarity, 1 Basic ... 5 Mythic
+
+# The game's lists pop their tiles in one after another when they open (ScrollView.set_data(...,
+# is_need_play_init_anim -> UiUtil.show_node_list_action): tile i waits 0.05 s * i, then slides 30 px up into
+# place (MoveTo 0.3 s, EaseCubicActionOut) while fading in (FadeTo 0.3 s, linear).
+POP_TIME = 0.3  # seconds for one tile to slide in
+POP_STEP = 0.05  # delay between tiles, in list order
+POP_LAST = 0.9  # no tile starts later than this (the game animates only the tiles it has drawn)
+POP_RISE = 0.23  # 30 px of the game's ~130 px tiles: how far below its place a tile starts, in tile heights
 
 
 # The wardrobe's rarity discs: grey Basic, teal Rare, purple Epic, gold Legendary, iridescent Mythic
@@ -359,6 +378,14 @@ class _RoundTileDelegate(QtWidgets.QStyledItemDelegate):
         painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
         circle = _tile_circle(option.rect)
         view = self.parent()
+        pop = view.pop(index.row()) if hasattr(view, "pop") else None
+        if pop is not None:  # the list's opening pop-in: slide up into place and fade in
+            below, opacity = pop
+            if opacity <= 0.0:
+                painter.restore()
+                return
+            painter.setOpacity(opacity)
+            painter.translate(0.0, below * option.rect.height())
         selected = bool(option.state & QtWidgets.QStyle.StateFlag.State_Selected) or (
             hasattr(view, "is_chosen") and view.is_chosen(index)
         )
@@ -409,6 +436,189 @@ def _draw_tick(painter, circle: QtCore.QRectF, sprites):
     if tick is not None:
         painter.drawPixmap(
             QtCore.QRectF(circle.right() - 22, circle.top() - 2, 24, 24), tick, QtCore.QRectF(tick.rect())
+        )
+
+
+TAB_SPARK = "particle_button_choose_01"  # the soft dot of the game's picked-tab particles
+
+
+def _vary() -> float:
+    """-1 to 1: a cocos particle setting is its value plus its variance times this."""
+    return random.uniform(-1.0, 1.0)
+
+
+class _TabSparkles(QtWidgets.QWidget):
+    """
+    The warm dots that drift over the picked rail tab: the game's com_tab_left node_com_teb1 particle emitter
+    (particle_button_choose_01.plist): 10 dots, each living 4 ± 1 s, moving 20 ± 10 px/s from anywhere within
+    40 px of the tab's centre, shrinking from 30 ± 15 px to nothing, pale gold turning amber, added on top.
+    The emitter points up in its node, which the rail turns a quarter (as it turns the glow), so on screen the
+    dots drift right to left. Sizes are in the game's pixels, scaled to the rail (a game tab is about 108 px wide).
+    """
+
+    LIMIT = 10
+    LIFE, LIFE_SPREAD = 4.0, 1.0
+    SPEED, SPEED_SPREAD = 20.0, 10.0
+    SPREAD = 40.0
+    SIZE, SIZE_SPREAD = 30.0, 15.0
+    START = (0.984314, 0.886275, 0.639216)
+    FINISH = (0.976471, 0.666667, 0.109804)
+    GAME_TAB = 108.0
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_NoSystemBackground)
+        self._tints: list = []
+        self._dots: list = []  # [x, y, age, life, speed, size, alpha] in game pixels about the tab's centre
+        self._spawn = 0.0
+        self._clock = QtCore.QElapsedTimer()
+        self._timer = QtCore.QTimer(self)
+        self._timer.setInterval(33)
+        self._timer.timeout.connect(self._tick)
+        self._tab = QtCore.QRect()
+        self.hide()
+
+    def set_texture(self, pixmap):
+        """Tinted copies of the dot from the start colour to the finish colour (the game tints it as it ages)."""
+        if pixmap is None or pixmap.isNull():
+            self._tints = []
+            return
+        dot = pixmap.toImage().convertToFormat(QtGui.QImage.Format.Format_ARGB32_Premultiplied)
+        self._tints = []
+        for step in range(8):
+            t = step / 7
+            colour = QtGui.QColor.fromRgbF(*(a + (b - a) * t for a, b in zip(self.START, self.FINISH)))
+            tinted = QtGui.QImage(dot)
+            painter = QtGui.QPainter(tinted)
+            painter.setCompositionMode(QtGui.QPainter.CompositionMode.CompositionMode_Multiply)
+            painter.fillRect(tinted.rect(), colour)
+            painter.setCompositionMode(QtGui.QPainter.CompositionMode.CompositionMode_DestinationIn)
+            painter.drawImage(0, 0, dot)
+            painter.end()
+            self._tints.append(QtGui.QPixmap.fromImage(tinted))
+
+    def place(self, tab: QtCore.QRect):
+        """Cover the picked tab (and room to its left for the drifting dots); a new tab starts the dots afresh."""
+        if not self._tints:
+            self.hide()
+            return
+        scale = tab.width() / self.GAME_TAB
+        room = int((self.SPREAD + self.SIZE) * scale) + 4
+        rise = int((self.SPEED + self.SPEED_SPREAD) * (self.LIFE + self.LIFE_SPREAD) * scale)
+        self.setGeometry(tab.adjusted(-room - rise, -room, room, room))
+        if tab != self._tab:
+            self._tab = QtCore.QRect(tab)
+            self._dots = []
+            self._spawn = 1.0  # the first dot right away
+        self._clock.restart()
+        self.show()
+        self.raise_()
+        self._timer.start()
+
+    def hideEvent(self, event):
+        self._timer.stop()
+        super().hideEvent(event)
+
+    def _tick(self):
+        if not self.isVisible() or self.visibleRegion().isEmpty():
+            return
+        step = min(0.1, self._clock.restart() / 1000.0)
+        for dot in self._dots:
+            dot[2] += step
+            dot[1] += dot[4] * step
+        self._dots = [dot for dot in self._dots if dot[2] < dot[3]]
+        self._spawn += step * self.LIMIT / self.LIFE  # cocos emits maxParticles / lifespan a second
+        spread = _vary
+        while self._spawn >= 1.0 and len(self._dots) < self.LIMIT:
+            self._spawn -= 1.0
+            self._dots.append(
+                [
+                    self.SPREAD * spread(),
+                    self.SPREAD * spread(),
+                    0.0,
+                    max(0.1, self.LIFE + self.LIFE_SPREAD * spread()),
+                    max(0.0, self.SPEED + self.SPEED_SPREAD * spread()),
+                    max(0.0, self.SIZE + self.SIZE_SPREAD * spread()),
+                    min(1.0, 1.0 + spread()),  # start alpha 1 ± 1, clamped as cocos does
+                ]
+            )
+        self._spawn = min(self._spawn, 1.0)
+        self.update()
+
+    def paintEvent(self, _event):
+        if not self._dots or not self._tints:
+            return
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
+        painter.setCompositionMode(QtGui.QPainter.CompositionMode.CompositionMode_Plus)  # additive, as the game
+        scale = self._tab.width() / self.GAME_TAB
+        centre = QtCore.QPointF(self._tab.center() - self.pos())
+        for x, y, age, life, _speed, size, alpha in self._dots:
+            t = age / life
+            side = size * (1.0 - t) * scale
+            if side < 0.5:
+                continue
+            painter.setOpacity(alpha + (1.0 - alpha) * t)  # the alpha goes from its start to the finish's 1
+            tint = self._tints[min(len(self._tints) - 1, int(t * len(self._tints)))]
+            point = centre + QtCore.QPointF(-y * scale, -x * scale)  # the node's up is the screen's left
+            target = QtCore.QRectF(point.x() - side / 2, point.y() - side / 2, side, side)
+            painter.drawPixmap(target, tint, QtCore.QRectF(tint.rect()))
+
+
+EMPTY_SPRITE = "pic_tongyong_quesheng_01"  # the game's crest for a list with nothing to show
+
+
+class _EmptyNote(QtWidgets.QWidget):
+    """The game's crest and a line under it, over a list whose search or Filter leaves nothing to show."""
+
+    HEIGHT = 300  # the crest (up to 220 tall) and two lines of text
+    WIDTH = 300
+
+    def __init__(self, sprites, parent):
+        super().__init__(parent)
+        self.sprites = sprites
+        self.top = 0  # never above this (the first row, whose "None" tile always stays)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        parent.installEventFilter(self)
+        self.hide()
+
+    def place(self):
+        """In the middle of the list area, as in the game, but below the first row."""
+        area = self.parentWidget().rect()
+        width = min(area.width() - 24, self.WIDTH)
+        top = max(self.top, (area.height() - self.HEIGHT) // 2)
+        self.setGeometry((area.width() - width) // 2, top, width, self.HEIGHT)
+        self.raise_()
+
+    def eventFilter(self, obj, event):
+        if obj is self.parentWidget() and event.type() == QtCore.QEvent.Type.Resize and self.isVisible():
+            self.place()
+        return False
+
+    def paintEvent(self, _event):
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
+        crest = _sprite(self.sprites, EMPTY_SPRITE)
+        top = 0.0
+        if crest is not None:
+            width = min(self.width() * 0.8, crest.width())
+            height = width * crest.height() / crest.width()
+            target = QtCore.QRectF((self.width() - width) / 2, 0, width, height)
+            painter.drawPixmap(target, crest, QtCore.QRectF(crest.rect()))
+            top = height + 8
+        painter.setPen(QtGui.QColor("#cbb68e"))
+        font = painter.font()
+        font.setPixelSize(16)
+        painter.setFont(font)
+        painter.drawText(
+            QtCore.QRectF(8, top, self.width() - 16, self.height() - top),
+            int(
+                QtCore.Qt.AlignmentFlag.AlignHCenter
+                | QtCore.Qt.AlignmentFlag.AlignTop
+                | QtCore.Qt.TextFlag.TextWordWrap
+            ),
+            "Nothing here matches the search or the Filter.",
         )
 
 
@@ -542,9 +752,50 @@ class _Tiles(QtWidgets.QListView):
         row = self.combo.currentIndex()
         return [row] if row >= 0 and not self.isRowHidden(row) else []
 
+    def play_pop(self):
+        """Pop the shown tiles in one after another, as the game's lists do when they open."""
+        rows = [row for row in range(self.model().rowCount()) if not self.isRowHidden(row)]
+        self._pop_order = {row: min(n * POP_STEP, POP_LAST) for n, row in enumerate(rows)}
+        self._pop_clock = QtCore.QElapsedTimer()
+        self._pop_clock.start()
+        if getattr(self, "_pop_timer", None) is None:
+            self._pop_timer = QtCore.QTimer(self)
+            self._pop_timer.setInterval(16)
+            self._pop_timer.timeout.connect(self._pop_tick)
+        self._pop_timer.start()
+        self.viewport().update()
+
+    def _pop_tick(self):
+        if self._pop_clock.elapsed() / 1000.0 > POP_LAST + POP_TIME:
+            self._pop_timer.stop()
+            self._pop_order = {}
+        self.viewport().update()
+
+    def pop(self, row):
+        """(distance below its place in tile heights, opacity) while the list pops in; None once settled."""
+        delay = getattr(self, "_pop_order", {}).get(row)
+        if delay is None:
+            return None
+        t = (self._pop_clock.elapsed() / 1000.0 - delay) / POP_TIME
+        if t >= 1.0:
+            return None
+        if t <= 0.0:
+            return POP_RISE, 0.0
+        return POP_RISE * (1.0 - t) ** 3, t  # cubic ease-out for the slide, a linear fade
+
+    def has_shown_items(self) -> bool:
+        """Whether the search and Filter leave any real item (not the "None" tile) shown; stops at the first."""
+        model = self.model()
+        return any(
+            not self.isRowHidden(row) and model.index(row, 0).data(QtCore.Qt.ItemDataRole.UserRole) is not None
+            for row in range(model.rowCount())
+        )
+
     def halo_rects(self):
         rects = []
         for row in self.chosen_rows():
+            if self.pop(row) is not None:
+                continue  # the halo comes back once its tile has popped in
             rect = self.visualRect(self.model().index(row, 0))
             if rect.isValid() and rect.intersects(self.viewport().rect()):
                 rects.append(rect)
@@ -581,6 +832,9 @@ class _Tiles(QtWidgets.QListView):
                 shown = self._filter in haystack
             self.setRowHidden(row, not shown)
         self._fit()
+        recheck = getattr(self.window(), "queue_empty_note", None)  # the crest follows a list that fills later
+        if recheck is not None:
+            recheck()
 
     def reflow(self):
         """Lay the tiles out again for the current width (after the list is expanded or folded back)."""
@@ -889,7 +1143,7 @@ ROW = 48  # a Filter line's height, as the game spaces them
 
 
 class _FilterRow(QtWidgets.QAbstractButton):
-    """One line of the Filter: a box that takes the game's gold tick, a rarity gem (if any) and the name."""
+    """One line of the Filter: the game's box (its gold tick in it when on), a rarity gem (if any) and the name."""
 
     def __init__(self, text, sprites, gem=None, color=None):
         super().__init__()
@@ -921,11 +1175,11 @@ class _FilterRow(QtWidgets.QAbstractButton):
         side = 30 * scale
         box = QtCore.QRectF(10, middle - side / 2, side, side)
         tick = _sprite(self.sprites, "pic_ktjs_gou")
-        base = _sprite(self.sprites, "pic_duijue_gouxuandiban")
+        frame = _sprite(self.sprites, "pic_duijiaoxiang_di1")
+        if frame is not None:  # 48 x 36 in the game: wider than tall
+            _draw_fit(painter, box.adjusted(-6, 0, 6, 0), frame)
         if self.on and tick is not None:
             _draw_fit(painter, box.adjusted(-2, -5, 6, 1), tick)
-        elif base is not None:
-            painter.drawPixmap(box.adjusted(3, 3, -3, -3), base, QtCore.QRectF(base.rect()))
         x = box.right() + 14 * scale
         gem = _sprite(self.sprites, self.gem) if self.gem else None
         gem_side = 28 * scale
@@ -1092,12 +1346,81 @@ class _FilterButton(QtWidgets.QToolButton):
         self.setFixedSize(180, 36)
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_Hover)
 
+    def _fitted(self, sprite):
+        """The filter bar box cut to its visible pixels and scaled to the button's height (it is drawn at 2x)."""
+        if sprite is None:
+            return None
+        key = (sprite.cacheKey(), self.height())
+        if getattr(self, "_fitted_of", None) != key:
+            image = sprite.toImage().convertToFormat(QtGui.QImage.Format.Format_Alpha8)
+            import numpy as np
+
+            row = image.bytesPerLine()
+            alpha = np.frombuffer(image.constBits(), np.uint8, row * image.height()).reshape(image.height(), row)
+            ys, xs = np.nonzero(alpha[:, : image.width()] > 8)
+            if not len(xs):
+                return sprite
+            cut = sprite.copy(int(xs.min()), int(ys.min()), int(xs.max() - xs.min() + 1), int(ys.max() - ys.min() + 1))
+            self._fitted_box = cut.scaledToHeight(self.height(), QtCore.Qt.TransformationMode.SmoothTransformation)
+            self._fitted_of = key
+        return self._fitted_box
+
+    def _edge_glow(self, box) -> QtGui.QImage:
+        """A gold rim in the box's exact shape, softly blurred into a glow (kept until the size changes)."""
+        if getattr(self, "_glow_of", None) == (self.size(), box.cacheKey()):
+            return self._glow
+        size = self.size()
+
+        def layer(rect):
+            image = QtGui.QImage(size, QtGui.QImage.Format.Format_ARGB32_Premultiplied)
+            image.fill(QtCore.Qt.GlobalColor.transparent)
+            painter = QtGui.QPainter(image)
+            painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
+            _draw_nine(painter, rect, box, 17)
+            painter.end()
+            return image
+
+        import numpy as np
+
+        def solid(image):  # where the box is drawn at all (its inside is see-through dark)
+            alpha = image.convertToFormat(QtGui.QImage.Format.Format_Alpha8)
+            row = alpha.bytesPerLine()
+            data = np.frombuffer(alpha.constBits(), np.uint8, row * size.height()).reshape(size.height(), row)
+            return data[:, : size.width()] > 8
+
+        edge = solid(layer(QtCore.QRectF(self.rect()))) & ~solid(
+            layer(QtCore.QRectF(self.rect()).adjusted(2.5, 2.5, -2.5, -2.5))
+        )
+        pixels = np.zeros((size.height(), size.width(), 4), np.uint8)
+        gold = QtGui.QColor(GOLD)
+        pixels[edge] = (gold.blue(), gold.green(), gold.red(), 255)  # premultiplied BGRA, fully opaque
+        premultiplied = QtGui.QImage.Format.Format_ARGB32_Premultiplied
+        rim = QtGui.QImage(pixels.data, size.width(), size.height(), premultiplied).copy()
+        smooth = QtCore.Qt.TransformationMode.SmoothTransformation
+        small = rim.scaled(max(1, size.width() // 4), max(1, size.height() // 4), mode=smooth)
+        blur = small.scaled(size, mode=smooth)  # shrunk and grown back: a cheap blur
+        glow = QtGui.QImage(size, QtGui.QImage.Format.Format_ARGB32_Premultiplied)
+        glow.fill(QtCore.Qt.GlobalColor.transparent)
+        painter = QtGui.QPainter(glow)
+        painter.setCompositionMode(QtGui.QPainter.CompositionMode.CompositionMode_Plus)
+        painter.drawImage(0, 0, blur)
+        painter.setOpacity(0.7)
+        painter.drawImage(0, 0, rim)
+        painter.end()
+        self._glow, self._glow_of = glow, (size, box.cacheKey())
+        return glow
+
     def paintEvent(self, event):
-        box = _sprite(self.sprites, "pic_shaixuan_di")
+        # "Filtered": the game's filter bar box (pic_shaixuanditiao), its edge glowing gold; "Filter": the plain box
+        filtered = self._fitted(_sprite(self.sprites, "pic_shaixuanditiao")) if self.active else None
+        box = filtered or _sprite(self.sprites, "pic_shaixuan_di")
         if box is not None:
             painter = QtGui.QPainter(self)
             painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
             _draw_nine(painter, QtCore.QRectF(self.rect()), box, 17)
+            if self.active:
+                painter.setCompositionMode(QtGui.QPainter.CompositionMode.CompositionMode_Plus)
+                painter.drawImage(0, 0, self._edge_glow(box))
             painter.end()
         arrow = _sprite(self.sprites, "pic_wushihuzhu_shaixuan_jiantou")  # the filter chevron, up as stored
         if arrow is not None:
@@ -1499,6 +1822,57 @@ class _Tag(QtWidgets.QLabel):
             _draw_nine(painter, QtCore.QRectF(self.rect()), box, 10)
             painter.end()
         super().paintEvent(event)
+
+
+class _BodySizeButton(QtWidgets.QAbstractButton):
+    """
+    The game's body size switch beside the outfit's name (com_details_right btn_shape): the figure on its disc, the
+    size's number at the bottom left and the switch arrows at the bottom right. Each click goes to the other size.
+    """
+
+    def __init__(self, sprites, parent=None):
+        super().__init__(parent)
+        self.sprites = sprites
+        self.number = 1  # body size I or II
+        self.setFixedSize(46, 46)
+        self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_Hover)
+
+    def set_number(self, number: int):
+        self.number = number
+        self.setToolTip("Body size 1 is original game size, size 2 is grown up")
+        self.update()
+
+    def paintEvent(self, _event):
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
+        painter.setOpacity(1.0 if self.underMouse() else 0.92)
+        rect = QtCore.QRectF(self.rect())
+        disc = _sprite(self.sprites, "pic_gangqin_di_01")
+        if disc is not None:
+            painter.drawPixmap(rect, disc, QtCore.QRectF(disc.rect()))
+        else:
+            _draw_round(painter, rect.adjusted(2, 2, -2, -2), self.sprites, False, self.underMouse())
+        figure = _sprite(self.sprites, "pic_tixing_xuanzhong")
+        if figure is not None:
+            place = QtCore.QRectF(rect.width() * 0.3, rect.height() * 0.14, rect.width() * 0.4, rect.height() * 0.56)
+            _draw_fit(painter, place, figure)
+        arrows = _sprite(self.sprites, "pic_jd_qiehuan")
+        if arrows is not None:
+            side = rect.width() * 0.44
+            _draw_fit(painter, QtCore.QRectF(rect.width() * 0.52, rect.height() * 0.5, side, side), arrows)
+        font = painter.font()
+        font.setPixelSize(13)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(QtGui.QColor("#f3e6c6"))
+        by_the_feet = QtCore.QRectF(rect.width() * 0.18, rect.height() * 0.46, rect.width() * 0.22, rect.height() * 0.3)
+        painter.drawText(
+            by_the_feet,
+            int(QtCore.Qt.AlignmentFlag.AlignCenter),
+            str(self.number),
+        )
 
 
 class _ItemTitle(QtWidgets.QWidget):

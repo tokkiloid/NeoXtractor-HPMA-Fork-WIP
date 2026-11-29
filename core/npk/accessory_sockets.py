@@ -22,7 +22,7 @@ SKELETONS = {
 
 
 def bone_key(name: str) -> str:
-    return str(name).strip().replace(" ", "_").lower()
+    return str(name).strip().replace(" ", "_").strip("_").lower()  # "bip001 head " loads as bip001_head_ from a mesh
 
 
 def for_library(library) -> "Sockets":
@@ -124,10 +124,12 @@ class Sockets:
             self._rest[sex] = result
         return self._rest[sex]
 
-    def attach(self, items, mesh_path: str, sex: str, report: list):
-        """The piece's items placed on its sockets (unchanged when the game skins it to the character)."""
-        with _LOCK:
-            rows = [row for row in self._all_rows(mesh_path) if row.get("bind_type") in (1, 2)]
+    def attach(self, items, mesh_path: str, sex: str, report: list, flip: bool = False):
+        """
+        The piece's items placed on its sockets (unchanged when the game skins it to the character). flip: on the
+        sockets of the game's flip button (an earring on the other ear, a brooch on the other side).
+        """
+        rows = self._socket_rows(mesh_path)
         if not rows:
             return items
         sockets = self.sockets(sex)
@@ -135,7 +137,7 @@ class Sockets:
         row = self._fitting_row(rows, items, sockets, rest)
         if row is None:
             return items  # modelled in character space already: leave it there
-        names = [n for n in (row.get("bind_params") or [])[1:] if isinstance(n, str)]
+        names = self._socket_names(row, flip)
         placed = []
         for socket_name in names:
             socket = sockets.get(socket_name)
@@ -157,6 +159,23 @@ class Sockets:
                     )
                 )
         return placed or items
+
+    @staticmethod
+    def _socket_names(row, flip=False) -> list[str]:
+        """The sockets a role_dress row hangs its piece on; flipped, those of bind_params_switch_earring."""
+        if flip and row.get("bind_params_switch_earring"):
+            return [n.strip() for n in row["bind_params_switch_earring"] if isinstance(n, str)]  # one has a space
+        return [n for n in (row.get("bind_params") or [])[1:] if isinstance(n, str)]
+
+    def _socket_rows(self, mesh_path: str) -> list[dict]:
+        """The piece's role_dress rows that hang it on sockets (bind types 1 and 2)."""
+        with _LOCK:
+            return [row for row in self._all_rows(mesh_path) if row.get("bind_type") in (1, 2)]
+
+    def can_flip(self, mesh_path: str) -> bool:
+        """Whether flipping moves the piece (a pair on both ears only swaps them: the same model either way)."""
+        rows = self._socket_rows(mesh_path)
+        return any(set(self._socket_names(row, True)) != set(self._socket_names(row)) for row in rows)
 
     # A placed piece this far from its socket's bone (model units; a character is ~17 tall) is in the wrong
     # space: e.g. glasses modelled at head height but listed on a socket that adds the head's height again
