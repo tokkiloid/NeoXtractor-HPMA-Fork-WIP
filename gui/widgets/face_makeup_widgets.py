@@ -46,7 +46,7 @@ UI_SHEETS = tuple(
     "ui\\spontaneous_move_chess\\resource\\spontaneous_move_chess_guide1",
     "ui\\senior_tailor\\resource\\senior_tailor_main1",
     "ui\\fbi_skin\\resource\\fbi_skin_tasktips_room1",  # the pet button's paw
-    "ui\\echo_screen\\resource\\plist1",  # the Filtered box
+    "ui\\ugc_scene\\resource\\plist1",  # the Filtered box's glow, the Filter's X
 )  # the wardrobe filter's ticks and frame
 
 
@@ -98,7 +98,8 @@ UI_SPRITES = {
     "bg_huixiang_pingzhidi_04",
     "pic_bg_sift",
     "pic_ktjs_gou",
-    "pic_shaixuanditiao",
+    "pic_tongyong_anniu01_001",
+    "icon_wskj_quxiao",
     "pic_gangqin_di_01",
     "pic_jd_qiehuan",
     "pic_duijiaoxiang_di1",
@@ -118,7 +119,6 @@ UI_SPRITES = {
     "icon_zhiboxin_sousuo",
     "icon_shengxu",
     "icon_jiangxu",
-    "icon_shejiao_guanbi",
     "pic_tongyong_biaoqian",
     "pic_tongyong_xian",
 }
@@ -1337,7 +1337,7 @@ class _FilterPanel(QtWidgets.QFrame):
 
 
 class _FilterButton(QtWidgets.QToolButton):
-    """The game's "Filter" under the list: its gold-edged box and gold chevron, down when shut, up when open."""
+    """The game's "Filter" under the list: its gold-edged box and gold chevron, up when shut, down when open."""
 
     def __init__(self, sprites):
         super().__init__()
@@ -1346,88 +1346,19 @@ class _FilterButton(QtWidgets.QToolButton):
         self.setFixedSize(180, 36)
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_Hover)
 
-    def _fitted(self, sprite):
-        """The filter bar box cut to its visible pixels and scaled to the button's height (it is drawn at 2x)."""
-        if sprite is None:
-            return None
-        key = (sprite.cacheKey(), self.height())
-        if getattr(self, "_fitted_of", None) != key:
-            image = sprite.toImage().convertToFormat(QtGui.QImage.Format.Format_Alpha8)
-            import numpy as np
-
-            row = image.bytesPerLine()
-            alpha = np.frombuffer(image.constBits(), np.uint8, row * image.height()).reshape(image.height(), row)
-            ys, xs = np.nonzero(alpha[:, : image.width()] > 8)
-            if not len(xs):
-                return sprite
-            cut = sprite.copy(int(xs.min()), int(ys.min()), int(xs.max() - xs.min() + 1), int(ys.max() - ys.min() + 1))
-            self._fitted_box = cut.scaledToHeight(self.height(), QtCore.Qt.TransformationMode.SmoothTransformation)
-            self._fitted_of = key
-        return self._fitted_box
-
-    def _edge_glow(self, box) -> QtGui.QImage:
-        """A gold rim in the box's exact shape, softly blurred into a glow (kept until the size changes)."""
-        if getattr(self, "_glow_of", None) == (self.size(), box.cacheKey()):
-            return self._glow
-        size = self.size()
-
-        def layer(rect):
-            image = QtGui.QImage(size, QtGui.QImage.Format.Format_ARGB32_Premultiplied)
-            image.fill(QtCore.Qt.GlobalColor.transparent)
-            painter = QtGui.QPainter(image)
-            painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
-            _draw_nine(painter, rect, box, 17)
-            painter.end()
-            return image
-
-        import numpy as np
-
-        def solid(image):  # where the box is drawn at all (its inside is see-through dark)
-            alpha = image.convertToFormat(QtGui.QImage.Format.Format_Alpha8)
-            row = alpha.bytesPerLine()
-            data = np.frombuffer(alpha.constBits(), np.uint8, row * size.height()).reshape(size.height(), row)
-            return data[:, : size.width()] > 8
-
-        edge = solid(layer(QtCore.QRectF(self.rect()))) & ~solid(
-            layer(QtCore.QRectF(self.rect()).adjusted(2.5, 2.5, -2.5, -2.5))
-        )
-        pixels = np.zeros((size.height(), size.width(), 4), np.uint8)
-        gold = QtGui.QColor(GOLD)
-        pixels[edge] = (gold.blue(), gold.green(), gold.red(), 255)  # premultiplied BGRA, fully opaque
-        premultiplied = QtGui.QImage.Format.Format_ARGB32_Premultiplied
-        rim = QtGui.QImage(pixels.data, size.width(), size.height(), premultiplied).copy()
-        smooth = QtCore.Qt.TransformationMode.SmoothTransformation
-        small = rim.scaled(max(1, size.width() // 4), max(1, size.height() // 4), mode=smooth)
-        blur = small.scaled(size, mode=smooth)  # shrunk and grown back: a cheap blur
-        glow = QtGui.QImage(size, QtGui.QImage.Format.Format_ARGB32_Premultiplied)
-        glow.fill(QtCore.Qt.GlobalColor.transparent)
-        painter = QtGui.QPainter(glow)
-        painter.setCompositionMode(QtGui.QPainter.CompositionMode.CompositionMode_Plus)
-        painter.drawImage(0, 0, blur)
-        painter.setOpacity(0.7)
-        painter.drawImage(0, 0, rim)
-        painter.end()
-        self._glow, self._glow_of = glow, (size, box.cacheKey())
-        return glow
-
     def paintEvent(self, event):
-        # "Filtered": the game's filter bar box (pic_shaixuanditiao), its edge glowing gold; "Filter": the plain box
-        filtered = self._fitted(_sprite(self.sprites, "pic_shaixuanditiao")) if self.active else None
-        box = filtered or _sprite(self.sprites, "pic_shaixuan_di")
+        box = _sprite(self.sprites, "pic_shaixuan_di")
         if box is not None:
             painter = QtGui.QPainter(self)
             painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
             _draw_nine(painter, QtCore.QRectF(self.rect()), box, 17)
-            if self.active:
-                painter.setCompositionMode(QtGui.QPainter.CompositionMode.CompositionMode_Plus)
-                painter.drawImage(0, 0, self._edge_glow(box))
             painter.end()
         arrow = _sprite(self.sprites, "pic_wushihuzhu_shaixuan_jiantou")  # the filter chevron, up as stored
         if arrow is not None:
             painter = QtGui.QPainter(self)
             painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
             turned = arrow.transformed(
-                QtGui.QTransform().rotate(0 if self.isChecked() else 180),
+                QtGui.QTransform().rotate(180 if self.isChecked() else 0),
                 QtCore.Qt.TransformationMode.SmoothTransformation,
             )
             middle = self.height() / 2
@@ -1436,7 +1367,7 @@ class _FilterButton(QtWidgets.QToolButton):
         painter = QtGui.QPainter(self)
         painter.setPen(QtGui.QColor(GOLD if self.active else ("#ffffff" if self.underMouse() else "#d9cdb4")))
         painter.drawText(
-            QtCore.QRectF(38, 0, self.width() - 40, self.height()),
+            QtCore.QRectF(38, 0, self.width() - 40 - (self.height() if self.active else 0), self.height()),
             int(QtCore.Qt.AlignmentFlag.AlignVCenter | QtCore.Qt.AlignmentFlag.AlignLeft),
             self.text(),
         )
@@ -2052,6 +1983,27 @@ class _HidePopup(QtWidgets.QFrame):
             row.update()
 
 
+_TRIMMED_ICONS: dict = {}
+
+
+def _trimmed_icon(pixmap):
+    """The pixmap cut to its visible pixels (cached)."""
+    key = pixmap.cacheKey()
+    if key not in _TRIMMED_ICONS:
+        import numpy as np
+
+        image = pixmap.toImage().convertToFormat(QtGui.QImage.Format.Format_Alpha8)
+        row = image.bytesPerLine()
+        alpha = np.frombuffer(image.constBits(), np.uint8, row * image.height()).reshape(image.height(), row)
+        ys, xs = np.nonzero(alpha[:, : image.width()] > 8)
+        _TRIMMED_ICONS[key] = (
+            pixmap.copy(int(xs.min()), int(ys.min()), int(xs.max() - xs.min() + 1), int(ys.max() - ys.min() + 1))
+            if len(xs)
+            else pixmap
+        )
+    return _TRIMMED_ICONS[key]
+
+
 class _RoundButton(QtWidgets.QAbstractButton):
     """A round button like the game's: a disc with a sprite, a colour or a short label; gold ring when on."""
 
@@ -2064,6 +2016,8 @@ class _RoundButton(QtWidgets.QAbstractButton):
         self.backdrop = None  # a game disc sprite under the icon, instead of the drawn round frame
         self.bare = False  # the icon alone, no disc (the game's collapse chevron)
         self.flipped = False  # the icon mirrored left-right
+        self.icon_share = 0.58  # the icon's size on a backdrop, as a share of the button
+        self.trim = False  # cut the icon to its visible pixels first (sprites with wide empty margins)
         self.setFixedSize(size, size)
         self.setToolTip(tip)
         self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
@@ -2080,9 +2034,11 @@ class _RoundButton(QtWidgets.QAbstractButton):
             painter.setOpacity(1.0 if self.underMouse() else 0.9)
             if backdrop is not None:
                 painter.drawPixmap(QtCore.QRectF(self.rect()), backdrop, QtCore.QRectF(backdrop.rect()))
+            if self.trim:
+                icon = _trimmed_icon(icon)
             if self.flipped:
                 icon = icon.transformed(QtGui.QTransform().scale(-1, 1))
-            share = 0.58 if backdrop is not None else 0.7
+            share = self.icon_share if backdrop is not None else 0.7
             side = self.width() * share
             _draw_fit(painter, QtCore.QRectF((self.width() - side) / 2, (self.height() - side) / 2, side, side), icon)
             return

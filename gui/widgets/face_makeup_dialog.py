@@ -398,9 +398,12 @@ class FaceMakeupDialog(QtWidgets.QDialog):
         self.filter_button.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         self.filter_button.setToolTip("Show only some rarities or traits")
         self.filter_button.toggled.connect(self._toggle_filter_panel)
-        # As in the game: "Filtered" and an X to clear it while the Filter hides something, then the sort button
-        self.filter_reset = _RoundButton("Clear the filter", self.sprites, 36, sprite="icon_shejiao_guanbi", text="×")
-        self.filter_reset.backdrop = "pic_duijue_gouxuandiban"  # the darkened disc under the gold X
+        # As in the game: "Filtered" with an X inside its box to clear it while the Filter hides something
+        self.filter_reset = _RoundButton("Clear the filter", self.sprites, 30, sprite="icon_wskj_quxiao", text="×")
+        self.filter_reset.setParent(self.filter_button)
+        self.filter_reset.move(self.filter_button.width() - self.filter_reset.width() - 5, 3)
+        self.filter_reset.backdrop = "pic_tongyong_anniu01_001"  # the game's dark disc with a thin rim, under its gold X
+        self.filter_reset.trim, self.filter_reset.icon_share = True, 0.42  # the X sprite has wide margins
         self.filter_reset.clicked.connect(self.filter_panel.reset)
         self.filter_reset.hide()
         self.rare_first = True  # Mythic first
@@ -415,7 +418,6 @@ class FaceMakeupDialog(QtWidgets.QDialog):
         filter_row.setContentsMargins(8, 0, 0, 0)
         filter_row.setSpacing(6)
         filter_row.addWidget(self.filter_button)
-        filter_row.addWidget(self.filter_reset)
         filter_row.addWidget(self.sort_button)
         filter_row.addStretch(1)
         panel_layout.addWidget(self.filter_bar)
