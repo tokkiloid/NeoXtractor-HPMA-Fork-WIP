@@ -73,7 +73,8 @@ known). It works like the game's wardrobe:
   (the wand follows the right hand). If you pick no pose, legendary and mythic outfits play their own idle, and
   lower tiers play the **Standard** pose, as in the game. A pose brings the props it needs, each playing its own
   animation, and props that belong to other poses are put away. A few poses put the wand away too, as they do in
-  the game. The particle effects some poses have are not shown yet.
+  the game. To inspect a pose's particle effect triggers, choose **Export → Pose effects (source JSON)…**.
+  See [the VFX reference](tools/vfx_reference/README.md) for the preview and Blender handoff.
 - **Owl**: picking an owl plays it landing on the hand, then the character holds it. Changing anything else ends
   it and the usual idle plays again; the owl comes back when you pick an owl again or choose the owl pose
   (持鸮而立), which shows the chosen owl on the hand.

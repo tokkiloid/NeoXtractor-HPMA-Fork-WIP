@@ -5,6 +5,7 @@ dye, outfit and accessories), preview it in 3D and export it as GLB / PMX / OBJ.
 
 from __future__ import annotations
 
+import json
 import ntpath
 import re
 import threading
@@ -279,6 +280,9 @@ class FaceMakeupDialog(QtWidgets.QDialog):
             action = export_menu.addAction(label)
             action.setToolTip(tip)
             action.triggered.connect(lambda _checked=False, fmt=fmt: self._export_pose(fmt))
+        effects_action = export_menu.addAction("Pose effects (source JSON)…")
+        effects_action.setToolTip("Save effect events, sockets, node trees and motion paths for the chosen pose.")
+        effects_action.triggered.connect(self._export_pose_effects)
         pet_menu = export_menu.addMenu("Pet")
         pet_menu.setObjectName("creatorPopover")
         pet_action = pet_menu.addAction("PMX + VMD…")
@@ -2418,6 +2422,31 @@ class FaceMakeupDialog(QtWidgets.QDialog):
         # Props, the owl and the pet are exported to the VMD too, if the view shows them
         props = [(o.mesh, o.clip) for o in getattr(self, "objects3d", []) if isinstance(o.clip, AttachedClip)]
         export_animations(self, self.game, self._sex(), names, fmt, _game_options(), props)
+
+    def _export_pose_effects(self):
+        from core.npk.pose_effects import pose_effects
+        from core.npk.stage_export import PackIndex
+        from gui.widgets.character_anim_export import _game_options
+
+        name = self.pose_clip_name()
+        if not name:
+            QtWidgets.QMessageBox.information(self, "Pose effects", "Pick a pose first.")
+            return
+        dest, _filter = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Save pose effect data", f"{name.split('+', 1)[0]}.neox-vfx-source.json", "JSON (*.json)"
+        )
+        if not dest:
+            return
+        try:
+            data = pose_effects(PackIndex(self.game, _game_options()), self._sex(), name.split("+"))
+            payload = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+            target = QtCore.QSaveFile(dest)
+            if not target.open(QtCore.QIODevice.OpenModeFlag.WriteOnly):
+                raise OSError(target.errorString())
+            if target.write(payload) != len(payload) or not target.commit():
+                raise OSError(target.errorString())
+        except (OSError, ValueError, SyntaxError, RuntimeError) as exc:
+            QtWidgets.QMessageBox.warning(self, "Pose effects", str(exc))
 
 
 def open_dialog(main_window, folder=None) -> None:
