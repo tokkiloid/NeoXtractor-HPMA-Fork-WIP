@@ -60,9 +60,16 @@ The branch starts from NeoXtractor commit `e9b3cdb` (19 April 2026) and adds the
   [pull request 4](https://github.com/tokkiloid/NeoXtractor-HPMA-check/pull/4) by Cindy-Master. Changed here: the
   rig is read once through `accessory_sockets.rig_root`, and the export lives with the Creator's other effects. The
   pull request's Blender add-on and Three.js capture reference are not included.
+- The ray materials follow the approach of the ray-mmd material mod 【Ray材质改】程序化眼部扩散高光束 (procedural
+  highlight by paierer): an edited `material_common_2.0.fxsub` that works the moving colour out in the shader with
+  ray's clock. None of its code is used.
 
 ## Third-party data
 
 `core/wem/data/packed_codebooks_aoTuV_603.bin` is the packed Vorbis codebook file from the
 [ww2ogg](https://github.com/hcs64/ww2ogg) project by Adam Gashlin (hcs), used to turn Wwise audio back into Ogg
 Vorbis. It is distributed under ww2ogg's own licence (`core/wem/LICENSE.ww2ogg.md`), as in NeoXtractor.
+
+`core/mesh_converter/ray_common.py` contains `Materials/material_common_2.0.fxsub` from
+[ray-mmd](https://github.com/ray-cast/ray-mmd) (Copyright (C) 2016-2018 Rui, MIT licence), with NeoXtractor's hooks
+added. The licence is kept in that file and written as `RAY_LICENSE.txt` beside every exported ray material.
