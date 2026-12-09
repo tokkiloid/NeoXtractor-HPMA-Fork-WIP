@@ -1,5 +1,5 @@
 """
-Character creator background work: loading the game data, sprites, icons and pieces off the UI thread, and
+Main Character Creator background work: loading the game data, sprites, icons and pieces off the UI thread, and
 the export job.
 """
 
@@ -26,6 +26,7 @@ from gui.widgets.face_makeup_data import (  # noqa: F401
     load_pose_props,
     load_wardrobe_items,
     offered_shapes,
+    not_brought,
     pose_items,
     poses,
     skin_icons,
@@ -35,11 +36,10 @@ from gui.widgets.face_makeup_widgets import (  # noqa: F401
     RARITY_GEM_FOLDER,
     RARITY_GEMS,
     SKIN_SPRITE_PREFIX,
+    TILE_ICON_PIXELS,
     UI_SHEETS,
     UI_SPRITES,
 )
-
-ICON_SIZE = 48
 
 
 class _Signals(QtCore.QObject):
@@ -52,9 +52,17 @@ class _Signals(QtCore.QObject):
     item_icons = QtCore.Signal(object)
     ui_sprites = QtCore.Signal(object)
     pose = QtCore.Signal(object, object, str)
+    stage = QtCore.Signal(str, object)
+    tap = QtCore.Signal(object)
+    pointers = QtCore.Signal(object)
 
 
-def _load(game, signals, read_options=None):
+OPENING_WAIT = 2.5  # seconds the loading waits for the window's opening animation, at most
+
+
+def _load(game, signals, read_options=None, opened=None):
+    if opened is not None:
+        opened.wait(OPENING_WAIT)
     try:
         library, faces, files = _library(game, read_options)
         options = {sex: library.options(sex) for sex in ("male", "female")}
@@ -73,7 +81,7 @@ def _load(game, signals, read_options=None):
         pass
 
 
-def _load_ui_sprites(index, signals):
+def _load_ui_sprites(index, signals, opened=None):
     """The wardrobe screen's own sprites (slot icons, round frames, buttons) from UI.npk, cut from their atlases."""
     import io
     import plistlib
@@ -119,6 +127,8 @@ def _load_ui_sprites(index, signals):
         signals.ui_sprites.emit(dict(sprites))  # rail icons, buttons, discs: show them right away
     except RuntimeError:
         return
+    if opened is not None:
+        opened.wait(OPENING_WAIT)
     sprites = {}
     for path in index.manifest():  # skin tone icons (image\\face\\skins\\icon_fuse_N)
         lower = path.lower()
@@ -137,14 +147,19 @@ def _load_ui_sprites(index, signals):
         pass
 
 
-def _load_ui_sprites_early(game, signals):
+def _load_ui_sprites_early(game, signals, opened=None):
     """The UI sprites as soon as the window opens: they need only the pack index, not the game data."""
     from gui.widgets.character_anim_export import _index
+    from gui.widgets.creator_pointer import load_pointers_worker
+    from gui.widgets.creator_switch import load_tap_worker
 
     try:
-        _load_ui_sprites(_index(game), signals)
+        index = _index(game)
+        _load_ui_sprites(index, signals, opened)
+        load_tap_worker(index, signals)
     except Exception:
         get_logger().exception("Could not load the creator's UI sprites")
+    load_pointers_worker(game, signals)
 
 
 def _load_icons(library, options, signals):
@@ -160,7 +175,7 @@ def _load_icons(library, options, signals):
                     image = None
                 if image is not None:
                     image = image.convert("RGBA")
-                    image.thumbnail((ICON_SIZE * 2, ICON_SIZE * 2))
+                    image.thumbnail((TILE_ICON_PIXELS, TILE_ICON_PIXELS))
                     icons[(option.kind, option.id)] = QtGui.QImage(
                         image.tobytes("raw", "RGBA"), image.width, image.height, QtGui.QImage.Format.Format_RGBA8888
                     ).copy()
@@ -182,7 +197,7 @@ def _load_item_icons(index, paths, signals):
         except Exception:
             image = None
         if image is not None:
-            image.thumbnail((ICON_SIZE * 2, ICON_SIZE * 2))
+            image.thumbnail((TILE_ICON_PIXELS, TILE_ICON_PIXELS))
             batch[path] = QtGui.QImage(
                 image.tobytes("raw", "RGBA"), image.width, image.height, QtGui.QImage.Format.Format_RGBA8888
             ).copy()
@@ -199,7 +214,7 @@ def _load_part_worker(library, path, texture, sockets, signals, sex=None, key=No
     try:
         items, error = load_wardrobe_items(library, path, report, texture, sockets, sex), ""
     except Exception as exc:
-        get_logger().exception("Character creator: loading %s failed", path)  # the traceback, in the console
+        get_logger().exception("Main Character Creator: loading %s failed", path)  # the traceback, in the console
         items, error = None, str(exc)
     try:
         signals.part.emit(key or choice_key(path, texture), items, error)
@@ -298,7 +313,6 @@ def _pose_animation(library, sex: str, pose, body_paths: list[str], report: list
 
 def export_face(
     parent,
-    game,
     library,
     folder,
     mesh_paths,
@@ -316,7 +330,8 @@ def export_face(
     pose=None,
 ):
     """
-    Write <output>/model.<fmt>: face (+ eyes, lashes, eyebrows) with the makeup baked in.
+    Write <output>/model.<fmt>: face (+ eyes, lashes, eyebrows) with the makeup baked in, and the outfits'
+    flow-light pictures in model_textures.
     pose: (clip, wand shown, prop ids, prop files) of the playing pose, whose props come along as they are shown;
     an FBX also carries the pose itself as its animation.
     """
@@ -369,19 +384,22 @@ def export_face(
             if cancelled():
                 raise InterruptedError
             progress(f"Loading {ntpath.basename(path)}", len(mesh_paths), len(mesh_paths) + 2)
-            output += dress_wardrobe_items(load_wardrobe_items(library, path, report, texture, sockets, sex), skin)
+            output += [
+                dict(item, path=item.get("path") or (None if item.get("body_piece") else path))  # as the Creator's
+                for item in dress_wardrobe_items(load_wardrobe_items(library, path, report, texture, sockets, sex), skin)
+            ]
         if pose is not None:
             clip, wand, props, prop_files = pose
             output = pose_items(output, clip, wand)
-            if not any(item.get("clips") for item in output):
-                output += load_pose_props(library, sex, props, report, prop_files)
+            output += not_brought(load_pose_props(library, sex, props, report, prop_files), output)
         from gui.widgets.character_exports import with_body_size
-        from core.npk.accessory_sockets import apply_bind_offsets
+        from core.npk.accessory_sockets import apply_bind_offsets, snap_brooches
 
         worn = [hair_choice[0].get("mesh") if hair_choice and isinstance(hair_choice[0], dict) else None] + [
             c[0] for c in choices if "\\clothes\\" in c[0].lower()
         ]
         output = apply_bind_offsets(library, output, worn)
+        output = snap_brooches(library, output)  # brooches rest on the clothes, as the Creator shows them
         body_paths = [c[0] for c in choices] + [os.path.join(folder, face + ".mesh")]
         clip = _pose_animation(library, sex, pose, body_paths, report) if fmt == "fbx" else None
         if clip is None:
@@ -392,6 +410,13 @@ def export_face(
         output = [item for item in output if item.get("name") not in hidden_names]
         progress(f"Writing model.{fmt}", len(mesh_paths) + 1, len(mesh_paths) + 2)
         written = writer(output, os.path.join(target, f"model.{fmt}"))
+        from gui.widgets.face_makeup_data import save_flow_effects, save_flow_textures, save_lens_effects
+
+        if fmt == "pmx":  # ray-mmd materials, with their own pictures
+            save_lens_effects(library, output, os.path.join(target, "model_textures"), report)
+            save_flow_effects(library, output, os.path.join(target, "model_textures"), report)
+        else:
+            save_flow_textures(library, output, os.path.join(target, "model_textures"), report)
         return f"{written}"
 
     start_export(parent, f"each:{fmt}", f"{face}_makeup", build)

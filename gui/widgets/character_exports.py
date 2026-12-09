@@ -90,10 +90,11 @@ def _emit(job_id: int, signal: str, *args) -> None:
         getattr(job["signals"], signal).emit(*args)
 
 
-def start_export(parent, kind: str, default_name: str, build) -> None:
+def start_export(parent, kind: str, default_name: str, build, after=None) -> None:
     """
     Ask for a target file, then run build(progress, cancelled, report) -> items and
-    write one .glb or .pmx in the background with a progress dialog.
+    write one .glb or .pmx in the background with a progress dialog. after(items, target, report, progress,
+    cancelled), if given, runs once the file is written (extra files beside it).
     """
     from core.mesh_converter import model_export
 
@@ -130,11 +131,15 @@ def start_export(parent, kind: str, default_name: str, build) -> None:
         if settings is not None:
             settings.set(SETTING_EXPORT_FOLDER, os.path.dirname(target), True)
 
-    dialog = QtWidgets.QProgressDialog(f"Exporting {os.path.basename(target)}…", "Cancel", 0, 0, parent)
-    dialog.setWindowTitle(title)
-    dialog.setMinimumDuration(0)
-    dialog.setAutoClose(False)
-    dialog.setAutoReset(False)
+    first = f"Exporting {os.path.basename(target)}…"
+    if hasattr(parent, "export_progress"):  # the Creator shows it in the game's band, no window (Esc cancels)
+        dialog = parent.export_progress(first)
+    else:
+        dialog = QtWidgets.QProgressDialog(first, "Cancel", 0, 0, parent)
+        dialog.setWindowTitle(title)
+        dialog.setMinimumDuration(0)
+        dialog.setAutoClose(False)
+        dialog.setAutoReset(False)
     cancel = threading.Event()
     signals = _ExportSignals()
     job_id = next(_EXPORT_IDS)
@@ -169,6 +174,14 @@ def start_export(parent, kind: str, default_name: str, build) -> None:
             get_logger().warning("%s: %s", title, error)
             QtWidgets.QMessageBox.warning(parent, title, error)
             return
+        if hasattr(parent, "show_toast"):  # the Creator tells it in the game's band, with the folder
+            from core.language import tr
+
+            folder = target if os.path.isdir(target) else os.path.dirname(os.path.abspath(target))
+            pose = kind.endswith("vmd") or default_name == "animations"
+            line = "Exported the pose successfully at" if pose else "Exported the model successfully at"
+            parent.show_toast(tr(line) + "\n" + folder)
+            return
         QtWidgets.QMessageBox.information(parent, title, f"Saved {path}")
 
     signals.progress.connect(progress)
@@ -193,11 +206,7 @@ def start_export(parent, kind: str, default_name: str, build) -> None:
             if not items:
                 raise ValueError("No meshes to export.")
             _emit(job_id, "progress", f"Writing {os.path.basename(target)}…", len(items), len(items))
-            if kind == "glb":
-                written = model_export.write_glb(items, target)
-            elif kind == "fbx":
-                written = model_export.write_fbx(items, target)
-            elif kind == "vmd":
+            if kind == "vmd":
                 from core.mesh_converter import vmd_export
 
                 pairs = []
@@ -218,7 +227,15 @@ def start_export(parent, kind: str, default_name: str, build) -> None:
                         )
                 written = f"{len(pairs)} model(s) with motion in {target}"
             else:
-                written = model_export.write_pmx(items, target)
+                written = model_export.WRITERS[kind](items, target)
+                if after is not None:
+                    after(
+                        items,
+                        target,
+                        report,
+                        lambda text, value, total: _emit(job_id, "progress", text, value, total),
+                        cancel.is_set,
+                    )
             untextured = [
                 f"{item['name']}: {part.get('material')}"
                 for item in items
@@ -368,9 +385,8 @@ EACH_FORMATS = (("GLB", "glb"), ("PMX", "pmx"), ("FBX", "fbx"), ("OBJ", "obj"))
 
 def textured_model(loader, path, metadata_files=()):
     """
-    loader.model(path), but when none of its parts has a texture, the first variant .gim that
-    points at the same mesh and does: faces have no material of their own, only skin-tone variants
-    (male_body_03_01.gim to _08.gim, _all.gim) that reuse the one mesh.
+    loader.model(path), or, when none of its parts has a texture, the first variant .gim on the same mesh that does
+    (faces only have skin-tone variants).
     """
     before = len(loader.report) if loader is not None else 0
     model = loader.model(path) if loader is not None else None
@@ -745,11 +761,8 @@ ICON_EXTENSIONS = (".dds", ".png", ".tga", ".jpg", ".ktx", ".pvr", ".astc")
 
 def export_item_icons(main_window) -> None:
     """
-    Save all of the game's 2D icons for character items as PNGs, keeping their names and sub-folders:
-    image/clothes (outfits, hats, hair, brooches), image/face (faces, eyes, earrings, glasses, lips,
-    skins) and image/hat_design_icon. Every icon is saved under the game's own file name, including icons
-    no item uses; to save the icons of the selected items under their item names, see
-    export_selected_item_icons.
+    Save every character item icon (image/clothes, image/face, image/hat_design_icon) as PNG under the game's own
+    names and folders; export_selected_item_icons saves the selected items' icons under their item names.
     """
     from core.npk.stage_export import game_root_for
 

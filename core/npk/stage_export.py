@@ -13,6 +13,7 @@ from pathlib import Path
 import numpy as np
 
 from core.npk.asset_paths import RESOURCE_FOLDER, manifest_lines, murmur3_32, normalize_path
+from core.npk.cartoon_shading import read_shading
 from core.npk.npk_file import NPKFile
 from core.npk.npkhash_v1 import mesh_hash
 
@@ -107,6 +108,7 @@ class PackIndex:
     def _pack(self, npk_path: Path):
         if npk_path not in self._open:
             npk = NPKFile(str(npk_path), self.options)
+            npk.read_lock = threading.Lock()  # see read()
             signatures = {}
             for local, index in enumerate(npk.indices):
                 signatures.setdefault(index.file_signature, local)
@@ -146,9 +148,11 @@ class PackIndex:
             return None
         npk_path, local, actual = found
         npk, _ = self._pack(npk_path)
-        with open(npk_path, 'rb') as stream:
+        # The entry passes through the pack's shared entries: two threads reading the same file at once (two creator
+        # windows loading, a look loading while the Creator does) would take it out from under each other
+        with npk.read_lock, open(npk_path, 'rb') as stream:
             npk.load_entry(local, stream)
-        entry = npk.entries.pop(local)
+            entry = npk.entries.pop(local)
         return bytes(entry.data), actual
 
     def scenes(self) -> list[str]:
@@ -273,19 +277,21 @@ def alpha_mode(slot: dict, has_alpha: bool) -> tuple[str, float]:
 def material_slots(index: PackIndex, gim_path: str, gim=None, report=None):
     """
     Read a model's material group (.mtg, or .mtl next to the model).
-    Returns (material path, [{'name', 'texture', 'mode', 'alpha_ref', 'cull'}, ...]).
+    Returns (material path, [{'name', 'texture', 'mode', 'alpha_ref', 'cull', 'shading'}, ...]).
     """
     mtg_element = gim.find('MtgFile') if gim is not None else None
     stem = gim_path.rsplit('.', 1)[0]
     mtg_path = clean_asset_path(mtg_element.get('MtgPath')) if mtg_element is not None else stem + '.mtg'
     local = stem + '.mtg'
+    elsewhere = mtg_path.rsplit('\\', 1)[0].lower() != stem.rsplit('\\', 1)[0].lower()
     if (
         mtg_path.lower() != local.lower()
-        and mtg_path.rsplit('\\', 1)[0].lower() != stem.rsplit('\\', 1)[0].lower()
+        and (elsewhere or index.locate(mtg_path) is None)
         and index.locate(local) is not None
     ):
         # The model points at a look-alike folder's material (x_jmr_02's for x_jmr\x_jmr_02, x_hazx02's for
-        # x_hazx_02) while its own sits next to it: that one is made for this mesh (sub-meshes, texture layout)
+        # x_hazx_02) while its own sits next to it: that one is made for this mesh (sub-meshes, texture layout).
+        # Or it misspells its own (famale_clothes_163_zbqs for female_clothes_163_zbqs)
         mtg_path = local
     found = index.read(mtg_path) or index.read(stem + '.mtl')
     slots = []
@@ -309,7 +315,10 @@ def material_slots(index: PackIndex, gim_path: str, gim=None, report=None):
                 'texture': texture_path,
                 'mode': transparent.get('TransparentMode', '0') if transparent is not None else '0',
                 'alpha_ref': int(float(states.get('AlphaRef', '0'))) if states is not None else 0,
+                'alpha_val': int(float(states.get('AlphaVal', '255'))) if states is not None else 255,
                 'cull': states.get('CullMode', '2') if states is not None else '2',
+                'shading': read_shading(material, lit_plain=mtg_path.lower().replace('/', '\\').startswith(
+                    'model\\character\\')),
             }
         )
     return mtg_path, slots
@@ -594,6 +603,10 @@ class StageLoader:
                     'image': image,
                     'alpha': alpha,
                     'cutoff': cutoff,
+                    'shading': slot['shading'] if slot else None,
+                    'mode': slot['mode'] if slot else None,  # the material's TransparentMode (effect meshes)
+                    'alpha_val': slot.get('alpha_val', 255) if slot else 255,  # its AlphaVal (opacity, of 255)
+                    'cull': slot.get('cull', '2') if slot else '2',  # its CullMode (2: back faces hidden)
                 }
             )
         return parts

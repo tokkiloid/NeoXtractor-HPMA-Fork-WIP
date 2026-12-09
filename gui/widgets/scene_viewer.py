@@ -13,11 +13,9 @@ from core.mesh_loader.loader import MeshLoader
 from core.logger import get_logger
 from gui.utils import scan_memory
 from gui.widgets.character_exports import (  # noqa: F401
-    BODY_SIZE_SETTING,
     EACH_FORMATS,
     ITEM_INFO_LABEL,
     ITEM_INFO_SETTING,
-    _EXPORT_JOBS,
     _selected_face_folder,
     body_size_adult,
     export_character_meshes_each,
@@ -30,7 +28,6 @@ from gui.widgets.character_exports import (  # noqa: F401
     read_entry_data,
     selected_mesh_specs,
     start_export,
-    textured_model,
     with_body_size,
 )
 from gui.widgets.scene_render import (  # noqa: F401

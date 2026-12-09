@@ -1,5 +1,5 @@
 """
-Character creator data, without Qt: the game's face folders, hair dye, wardrobe lists (outfits, recolours,
+Main Character Creator data, without Qt: the game's face folders, hair dye, wardrobe lists (outfits, recolours,
 socket attachments), face presets, and loading / dressing the pieces for the 3D view and the export.
 """
 
@@ -12,7 +12,10 @@ import threading
 from types import SimpleNamespace
 
 import numpy as np
+from core.caches import Bounded, cache_of
 from core.logger import get_logger
+from core.npk.cartoon_shading import with_lens, with_settings
+from core.npk.sfx_effects import animated_models  # noqa: F401  (its old home)
 
 BODY_FOLDERS = ("model\\character\\appearance\\boy\\high\\body\\", "model\\character\\appearance\\girl\\high\\body\\")
 
@@ -84,11 +87,7 @@ def _face_sort(folder):
 
 
 def _hair_data(game, library):
-    """
-    Hairstyles with their in-game English names: the dyeable ones (hair_color_tex), then the basic ones the
-    game colours with preset variants instead of dye (color_hair: Spring Curls, Royal Grace...), and the dye
-    colours.
-    """
+    """Hairstyles with their English names (dyeable ones, then basic ones with preset colours) and the dyes."""
     from core.npk import game_tables, hair_dye
     from core.npk.stage_export import read_options_for
 
@@ -106,6 +105,8 @@ def _hair_data(game, library):
         link = game_tables.link_for(links, hair["mesh"]) if links else None
         stem = hair["folder"].rsplit("\\", 1)[-1]
         hair["name"] = f"{link['name']}  ·  {stem}" if link and link.get("name") else stem
+        item = library.tables.keyed_rows("item").get(link.get("item")) if link and link.get("name") else None
+        hair["local"] = game_tables.local_name(library.tables, item, stem) if item else None
         hair["icon"] = link.get("icon") if link else None
         hair["rarity"] = game_tables.item_rarity(library.tables, link.get("item")) if link else None
         hair["traits"] = game_tables.item_traits(library.tables, link.get("item")) if link else ()
@@ -147,10 +148,8 @@ def mvar_texture(library, gim: str, number, cache: dict | None = None) -> str | 
 
 def _basic_hairs(library, listed) -> list[dict]:
     """
-    The basic hairstyles that are not dyeable, from color_hair: each named style item lists its colour items,
-    whose dress rows hold the model (<folder>\\<folder>_NN.gim, one per preset colour) or
-    the texture (model_tex on one model). Those are the style's presets, picked with swatches as in the game;
-    the first is shown at first. qs / rs stay None (no dye).
+    The basic (not dyeable) hairstyles from color_hair: each style's colour items give its presets, a model per
+    colour (<folder>_NN.gim) or a texture on one model. qs / rs stay None.
     """
     from core.npk import game_tables
 
@@ -180,7 +179,7 @@ def _basic_hairs(library, listed) -> list[dict]:
             continue
         gim = dress["model"].replace("/", "\\")
         folder = gim.rsplit("\\", 1)[0]
-        if folder.lower() in listed or library.index.read(gim) is None:
+        if folder.lower() in listed or library.index.locate(gim) is None:  # there or not: no need to read it
             continue
         listed.add(folder.lower())
         name = english.get(item.get("name", ""), "").strip()
@@ -207,6 +206,7 @@ def _basic_hairs(library, listed) -> list[dict]:
                 "dress_id": dress.get("id"),
                 "sex": "female" if "\\girl\\" in folder.lower() else "male",
                 "name": f"{name}  ·  {stem}" if name else stem,
+                "local": game_tables.local_name(tables, item, stem) if name else None,
                 "icon": None if game_tables.is_generic_icon(icon) else icon,
                 "rarity": game_tables.item_rarity(tables, style_id),
                 "traits": game_tables.item_traits(tables, style_id),
@@ -247,6 +247,10 @@ PET_SHOULDER_MAX, PET_SHOULDER_SIZE = 6.5, 3.0
 DRESS_SEXES = {1: ("male",), 2: ("female",), 3: ("male", "female")}
 
 
+# outfits that have dress rows (and an unnamed item) in the game but are not out yet: left out of the lists
+UNRELEASED = ("aisidaila_",)
+
+
 def _outfit_group(parts) -> str:
     """The outfit a model belongs to: its number (male_clothes_182_wyds_mao -> 182), else its folder."""
     folder = parts[6].lower() if len(parts) > 6 else ""
@@ -256,14 +260,16 @@ def _outfit_group(parts) -> str:
 
 def _wardrobe(library, links):
     """
-    Builds the wardrobe lists for each gender and slot from the game's dress rows, so each outfit and each of its
-    recolours becomes one entry. Models with no dress row are added at the end, except incomplete remakes, which are
-    hidden. Also returns, for each hat, the trimmed hairstyles it uses.
+    The wardrobe lists per sex and slot from the dress rows (one entry per outfit and recolour; models without a
+    row last, incomplete remakes hidden), and each hat's trimmed hairstyles.
     """
     import xml.etree.ElementTree as ET
+    from core.mesh_converter import character_anim
     from core.npk import game_tables
 
     kinds = {kind for kind, _label in WARDROBE}
+    paths_now = library.index.manifest()
+    clips = {sex: {n.lower() for n in character_anim.animation_names(paths_now, sex)} for sex in ("female", "male")}
     found = {"male": {k: [] for k in kinds}, "female": {k: [] for k in kinds}}
     masks: dict[str, dict[str, str]] = {}
     files: dict[str, list[str]] = {}
@@ -314,16 +320,8 @@ def _wardrobe(library, links):
     default_cache: dict = {}
 
     def default_texture(gim):
-        """The model's own colour texture (Tex0 of the material next to it, else the one it points at)."""
         if gim not in default_cache:
-            default_cache[gim] = None
-            stem = gim.rsplit(".", 1)[0]
-            for mtg in (stem + ".mtg",):
-                found_mtg = library.index.read(mtg)
-                if found_mtg is not None:
-                    match = re.search(r'<Tex0 Value="([^"]+)"', found_mtg[0].decode("utf-8", "replace"))
-                    default_cache[gim] = match.group(1) if match else None
-                    break
+            default_cache[gim] = _model_texture(library, gim)
         return default_cache[gim]
 
     # Models the game gives colour variants (model_mtg_id > 0 without a texture of their own)
@@ -337,6 +335,42 @@ def _wardrobe(library, links):
     }
     incomplete_cache: dict[str, bool] = {}
     hidden: set = set()
+    dress_rows = tables.keyed_rows("role_dress")
+    every_path = {path.lower(): path for path in paths_now}
+    dye_rows = tables.keyed_rows("hair_color_tex")
+
+    def transform_of(dress):
+        """
+        An outfit's other look (role_dress trans_*), or None: the change clip (<clip>_on / _off), the models it
+        brings on trans_socket, and what the look wears: a hairstyle (trans_model_1_bind_dress) and added pieces
+        (trans_model_2_bind_dress).
+        """
+        clip = str(dress.get("trans_ani") or "")
+        if not clip:
+            return None
+        socket = str(dress.get("trans_socket") or "fx_root")
+        props = [[str(gim).replace("/", "\\"), socket] for gim in dress.get("trans_model") or () if gim]
+        hair, pieces = None, []
+        for field in ("trans_model_1_bind_dress", "trans_model_2_bind_dress"):
+            for bound in dress.get(field) or ():
+                row = dress_rows.get(bound)
+                if not isinstance(row, dict) or not row.get("model"):
+                    continue
+                bound_gim = str(row["model"]).replace("/", "\\")
+                # hairstyles are not among the wardrobe files: their mesh is found by name
+                bound_mesh = mesh_for(bound_gim) or every_path.get(bound_gim.rsplit(".", 1)[0].lower() + ".mesh")
+                if bound_mesh is None:
+                    continue
+                if row.get("part") == 1:  # a hairstyle
+                    dye = dye_rows.get(bound)
+                    dye_folder = (
+                        str(dye["high_rs_tex"]).replace("/", "\\").rsplit("\\", 1)[0]
+                        if isinstance(dye, dict) and dye.get("high_rs_tex") else None
+                    )
+                    hair = {"mesh": bound_mesh, "folder": dye_folder}
+                else:
+                    pieces.append(bound_mesh)
+        return {"clip": clip, "props": props, "hair": hair, "pieces": pieces}
 
     # Keep one dress row per model and texture: the one with the best name and icon. The game repeats outfits across
     # shop, transformation and event rows, and most of those copies have no item of their own.
@@ -380,7 +414,10 @@ def _wardrobe(library, links):
         icon = item.get("icon_path") if item else None
         if icon and game_tables.is_generic_icon(icon):
             icon = None
-        score = (item is not None, bool(title), bool(icon))
+        # on a tie, the base dress before its upgraded one (idle_tbp_*: Darkness Incarnate's idle_tbp_hazx), whose
+        # idle the outfit's effects don't name (its dark aura, attachment 1100, plays in idle_hazx only)
+        base = "_tbp" not in str(dress.get("idle_action") or "").lower()
+        score = (item is not None, bool(title), bool(icon), base)
         group = _outfit_group(parts)
         for sex in sexes:
             if item is not None:
@@ -394,9 +431,14 @@ def _wardrobe(library, links):
                     "mesh": mesh,
                     "texture": texture,
                     "title": title,
+                    "item": item,
                     "icon": icon,
                     "sockets": list(dress.get("socket_list") or []),
                     "idle": dress.get("idle_action") or None,
+                    # the outfit's second idle (idle_xiuxian_*), which brings the props it is shown with
+                    "leisure": dress.get("idle_action_2") if str(dress.get("idle_action_2") or "").lower() in clips[sex]
+                    else None,
+                    "transform": transform_of(dress),
                     "rarity": game_tables.item_rarity(tables, item.get("_id")) if item else None,
                     "traits": game_tables.item_traits(tables, item.get("_id")) if item else (),
                     "tags": game_tables.item_tags(tables, item.get("_id")) if item else (),
@@ -405,6 +447,8 @@ def _wardrobe(library, links):
         kind, mesh, texture = row["kind"], row["mesh"], row["texture"]
         if not row["score"][0] and (sex, kind, row["group"]) in has_item:
             continue  # a piece of a sold outfit (hood, effects, inner layer)
+        if mesh.rsplit("\\", 1)[-1].lower().startswith(UNRELEASED):
+            continue
         stem = mesh.rsplit("\\", 1)[-1][:-5]
         if texture:
             tex_stem = texture.rsplit("\\", 1)[-1].rsplit(".", 1)[0]
@@ -417,11 +461,14 @@ def _wardrobe(library, links):
         found[sex][kind].append(
             {
                 "name": f"{title}  ·  {stem}" if title else stem,
+                "local": game_tables.local_name(tables, row["item"], stem) if title else None,
                 "path": mesh,
                 "icon": row["icon"],
                 "texture": texture,
                 "sockets": row["sockets"],
                 "idle": row["idle"],
+                "leisure": row["leisure"],
+                "transform": row["transform"],
                 "rarity": row["rarity"],
                 "traits": row["traits"],
                 "tags": row["tags"],
@@ -448,6 +495,7 @@ def _wardrobe(library, links):
             found[sex][parts[5]].append(
                 {
                     "name": f"{link['name']}  ·  {stem}",
+                    "local": game_tables.local_name(tables, tables.keyed_rows("item").get(link.get("item")), stem),
                     "path": path,
                     "icon": link.get("icon"),
                     "texture": None,
@@ -479,6 +527,7 @@ def _item_entry(tables, english, item_id, item, path: str, stem: str, order: str
         title = ""
     return {
         "name": f"{title}  ·  {stem}" if title else stem,
+        "local": game_tables.local_name(tables, item, stem) if title else None,
         "path": path,
         "icon": item.get("icon_path"),
         "texture": None,
@@ -538,9 +587,8 @@ def _owl_on_root(library, items, path, sex, report):
 
 def owl_clip(library, gim: str, character_clip: str, sex: str):
     """
-    The owl's own clip for a character clip: its female or male version first (buy_born_maotouying_nv), then the
-    plain one; the landing-then-holding preview pairs the owl's two; the owl pose, which has no owl clip, uses the
-    holding one. None when the owl has none.
+    The owl's clip for a character clip (its sexed version first, then the plain one; the preview pairs landing and
+    holding; the owl pose uses holding), or None.
     """
     from core.npk.neox_anim import SequenceClip
 
@@ -560,13 +608,13 @@ def owl_clip(library, gim: str, character_clip: str, sex: str):
 
 def _pets(library, english) -> list[dict]:
     """
-    The released pets as wardrobe entries: item -> beasts_list row -> character row, whose model_file is the pet's
-    .gim. Its sockets entry carries what the pet needs: ("pet", .gim, the rig socket it rides on or "" for the
-    floor, its own idle, its scale).
+    The released pets as wardrobe entries (item -> beasts_list -> character model_file). sockets holds ("pet", .gim,
+    rig socket or "" for the floor, its idle, its scale).
     """
     tables = library.tables
     characters, beasts = tables.keyed_rows("character"), tables.keyed_rows("beasts_list")
     entries = []
+    dyes = _pet_dyes(tables)
     for item_id, item in tables.keyed_rows("item").items():
         if not isinstance(item, dict) or item.get("type") != PET_ITEM or not item.get("launch"):
             continue
@@ -578,9 +626,39 @@ def _pets(library, english) -> list[dict]:
         socket = beast.get("shoulder_socket") or ""
         pet = ("pet", gim, socket, beast.get("shoulder_idle_anim") or "", _pet_scale(library, gim, socket, beast))
         mesh = _gim_mesh(library, gim)
-        entries.append(_item_entry(tables, english, item_id, item, mesh, stem, str(item_id).zfill(8), [pet]))
+        entry = _item_entry(tables, english, item_id, item, mesh, stem, str(item_id).zfill(8), [pet])
+        colours = [(mvar_texture(library, gim, number), hex_colour) for number, hex_colour in dyes.get(item_id, ())]
+        if any(texture for texture, _hex in colours):
+            entry["colours"] = [(None, PET_ORIGINAL_SWATCH)] + [pair for pair in colours if pair[0]]
+        entries.append(entry)
     entries.sort(key=lambda entry: entry["order"])
     return entries
+
+
+PET_ORIGINAL_SWATCH = "#9a9a9a"  # the game's grey swatch for a pet's own colours
+PET_COLOUR_ITEM = 1  # item.type of a pet's colour (tagged chongwu_waiguan)
+
+
+def _pet_dyes(tables) -> dict[int, list[tuple[int, str]]]:
+    """
+    {pet item id: [(.mvar variant, swatch hex)]} of the pets' colours: item <pet id><N> picks variant N of the pet's
+    .mvar (the rabbit's 70211-70213, whose colours match variants 1-3), in the game's order.
+    """
+    found: dict[int, list[tuple[int, str]]] = {}
+    for item_id, item in tables.keyed_rows("item").items():
+        if not isinstance(item, dict) or item.get("type") != PET_COLOUR_ITEM or not item.get("launch"):
+            continue
+        params = item.get("sub_type_param") or ()
+        if "chongwu_waiguan" not in (item.get("item_tags") or ()) or not params or not item.get("color_id"):
+            continue
+        try:
+            pet = int(params[0])
+        except (TypeError, ValueError):
+            continue
+        number = str(item_id).removeprefix(str(pet))
+        if number.isdigit() and str(item_id) != str(pet):
+            found.setdefault(pet, []).append((int(number), str(item["color_id"])))
+    return {pet: sorted(pairs) for pet, pairs in found.items()}
 
 
 def _pet_scale(library, gim: str, socket: str, beast: dict) -> float:
@@ -638,8 +716,8 @@ def pet_clip(library, gim: str, idle: str):
     return None
 
 
-def write_pet_pmx_vmd(library, mesh_path: str, pet, folder) -> tuple:
-    """A pet on its own as PMX + VMD."""
+def write_pet_pmx_vmd(library, mesh_path: str, pet, folder, only: str = "", texture=None) -> tuple:
+    """A pet on its own as PMX + VMD. only: "pmx" or "vmd" for one of them (the other is None); they fit together."""
     import copy
 
     from core.mesh_converter import vmd_export
@@ -647,12 +725,35 @@ def write_pet_pmx_vmd(library, mesh_path: str, pet, folder) -> tuple:
     from core.npk.stage_export import StageLoader
 
     _kind, gim, _socket, idle, scale = tuple(pet)[:5]
-    model = StageLoader(library.index, max_texture_size=8192).model(mesh_path)
     clip = pet_clip(library, gim, idle or "idle")
+    if clip is None:
+        raise ValueError("The pet's idle could not be read.")
+    return write_alone_pmx_vmd(library, mesh_path, clip, scale, folder, only, texture)
+
+
+def write_alone_pmx_vmd(library, mesh_path: str, clip, scale: float, folder, only: str = "", texture=None) -> tuple:
+    """
+    A model on its own (a pet, an owl) as PMX + VMD playing clip, shrunk by scale like in the creator. only: "pmx" or
+    "vmd" for one of them (the other is None); they fit together. Its own rig is kept (not translated for MMD).
+    texture: a colour of its .mvar (a pet's).
+    """
+    import copy
+
+    from core.mesh_converter import vmd_export
+    from core.npk import anim_library
+    from core.npk.neox_anim import SequenceClip
+    from core.npk.stage_export import StageLoader
+
+    model = StageLoader(library.index, max_texture_size=8192).model(mesh_path)
     if model is None or clip is None:
-        raise ValueError("The pet's model or its idle could not be read.")
+        raise ValueError("The model or its clip could not be read.")
     mesh, parts = model
-    anim_library.match_bones(clip, mesh)
+    if isinstance(clip, SequenceClip):  # the owl's landing, then its holding idle
+        for part in (clip.first, clip.then):
+            anim_library.match_bones(part, mesh)
+        clip.bone_names = clip.first.bone_names
+    else:
+        anim_library.match_bones(clip, mesh)
     if abs(scale - 1.0) > 1e-6:  # shrunk like in the creator: the model and its motion alike
         mesh = copy.copy(mesh)
         mesh.position = [tuple(np.asarray(p, float) * scale) for p in mesh.position]
@@ -661,8 +762,9 @@ def write_pet_pmx_vmd(library, mesh_path: str, pet, folder) -> tuple:
         clip = _ScaledClip(clip, scale)
     name = mesh_path.rsplit("\\", 1)[-1].rsplit(".", 1)[0]
     item = {"name": name, "mesh": mesh, "parts": parts, "animation": clip}
-    # Pets keep their own rig for now; it isn't translated for MMD yet
-    return vmd_export.write_pmx_vmd(item, folder, translate=False)
+    if texture:
+        item = _recolour(library, [item], texture, [], mesh_path)[0]
+    return vmd_export.write_pmx_vmd(item, folder, translate=False, only=only)
 
 
 class _ScaledClip:
@@ -788,6 +890,7 @@ def poses(library) -> dict[str, list[dict]]:
             found[sex].append(
                 {
                     "name": title,
+                    "local": game_tables.local_name(tables, name_key),
                     "clip": clip,
                     "icon": item.get("icon_path") or row.get("icon"),
                     "rarity": game_tables.item_rarity(tables, item_id) if item_id else None,
@@ -847,6 +950,21 @@ def _pose_props(tables) -> dict[tuple[str, str], list[int]]:
     return found | loose
 
 
+def _model_of(item) -> str:
+    """The model file a shown piece comes from (its .gim's name), or its own name."""
+    gim = (item.get("attach") or {}).get("gim") or item.get("path") or item.get("name") or ""
+    return ntpath.basename(str(gim)).rsplit(".", 1)[0].lower()
+
+
+def not_brought(props, shown) -> list[dict]:
+    """
+    A pose's props but those the shown pieces already bring (the same model): Radiant Rebirth's staff, which the
+    outfit itself shows in its own clips, no longer keeps out the phoenix the rig brings in its leisure idle.
+    """
+    brought = {_model_of(item) for item in shown}
+    return [prop for prop in props if _model_of(prop) not in brought]
+
+
 def pose_items(items, clip: str | None, wand: bool = True) -> list[dict]:
     """
     The pieces shown while a clip plays: props of other clips are put away, the wand when the pose has none, and the
@@ -903,6 +1021,112 @@ def load_pose_props(library, sex: str, ids, report, files=()) -> list[dict]:
     return pieces
 
 
+def nested_items(library, item, loader=None) -> list[dict]:
+    """
+    The models a shown prop keeps on its own sockets (BoundObject .gim), hung on the prop's bones (or where a brooch
+    hangs, for sockets without a bone), each playing its own "idle" on its parent's clip. Always shown with their
+    prop (a guess: no trigger names them).
+    """
+    import xml.etree.ElementTree as ET
+    from core.npk import accessory_sockets
+    from core.npk.stage_export import StageLoader
+
+    attach = item.get("attach") or {}
+    if item.get("socket_bone") and item.get("socket_offset") is not None:
+        return _socket_nested_items(library, item, loader)
+    gim = str(attach.get("gim") or "")
+    if not gim.lower().endswith(".gim") or attach.get("parent") is not None:
+        return []  # one level is enough: no bird carries anything
+    found = library.index.read(gim)
+    try:
+        root = ET.fromstring(found[0]) if found is not None else None
+    except ET.ParseError:
+        root = None
+    table = root.find("Sockets") if root is not None else None
+    mesh = item["mesh"]
+    names = list(getattr(mesh, "bone_name", None) or [])
+    loader = loader or StageLoader(library.index, max_texture_size=8192)
+    pieces = []
+    for socket in table if table is not None else []:
+        models = [o.get("Name", "").replace("/", "\\") for o in socket.iter("Object")]
+        models = [m for m in models if m.lower().endswith(".gim")]
+        bone = f"{attach.get('tag')}_{accessory_sockets.bone_key(socket.get('BoneName') or '')}"
+        if not models or not socket.get("BoneName") or bone not in names:
+            continue
+        values = [v for v in (socket.get("MatrixToBone") or "").strip("[] ").split(",") if v.strip()]
+        try:
+            offset = np.asarray([float(v) for v in values], float).reshape(4, 4)
+        except ValueError:
+            offset = np.eye(4)
+        rest = np.asarray(mesh.bone_matrix[names.index(bone)], float)
+        for model_path in models:
+            model = loader.model(model_path)
+            if model is None:
+                continue
+            tag = ntpath.basename(model_path).rsplit(".", 1)[0]
+            pieces.append(
+                {
+                    "name": tag,
+                    "mesh": accessory_sockets._place(model[0], offset @ rest, bone, rest, tag),
+                    "parts": [dict(part) for part in model[1]],
+                    "attach": {"gim": model_path, "bone": bone, "offset": offset, "tag": tag, "clip": "idle",
+                               "parent": item},
+                }
+            )
+    return pieces
+
+
+def _socket_nested_items(library, item, loader=None) -> list[dict]:
+    """nested_items for a piece on the character's sockets: its models on sockets without a bone, where it hangs."""
+    import xml.etree.ElementTree as ET
+    from core.npk import accessory_sockets
+    from core.npk.stage_export import StageLoader
+
+    path = str(item.get("path") or "")
+    gim = path[:-5] + ".gim" if path.lower().endswith(".mesh") else path
+    found = library.index.read(gim) if gim.lower().endswith(".gim") else None
+    try:
+        root = ET.fromstring(found[0]) if found is not None else None
+    except ET.ParseError:
+        root = None
+    table = root.find("Sockets") if root is not None else None
+    bone, sex = item["socket_bone"], item.get("socket_sex", "female")
+    rest = accessory_sockets.for_library(library).rest(sex).get(bone)
+    if table is None or rest is None:
+        return []
+    rest = np.asarray(rest, float)
+    loader = loader or StageLoader(library.index, max_texture_size=8192)
+    pieces = []
+    for socket in table:
+        models = [o.get("Name", "").replace("/", "\\") for o in socket.iter("Object")]
+        models = [m for m in models if m.lower().endswith(".gim")]
+        if not models or socket.get("BoneName"):
+            continue
+        values = [v for v in (socket.get("MatrixToBone") or "").strip("[] ").split(",") if v.strip()]
+        try:
+            own = np.asarray([float(v) for v in values], float).reshape(4, 4)
+        except ValueError:
+            own = np.eye(4)
+        offset = own @ np.asarray(item["socket_offset"], float)
+        for model_path in models:
+            model = loader.model(model_path)
+            if model is None:
+                continue
+            tag = ntpath.basename(model_path).rsplit(".", 1)[0]
+            pieces.append(
+                {
+                    "name": tag,
+                    "mesh": accessory_sockets._place(model[0], offset @ rest, bone, rest, tag),
+                    "parts": [dict(part) for part in model[1]],
+                    "attach": {"gim": model_path, "bone": bone, "offset": offset, "tag": tag, "clip": "idle"},
+                    "socket_param": item.get("socket_param"),
+                    "socket_bone": bone,
+                    "socket_sex": sex,
+                }
+            )
+    return pieces
+
+
 def prop_clip(library, gim: str, clip_name: str):
     """
     A prop's own animation for a character clip: the clip of the same name in the prop's .animconfig, on the prop's
@@ -929,8 +1153,9 @@ def prop_clip(library, gim: str, clip_name: str):
                         config_name = named
         except ET.ParseError:
             get_logger().debug("Unreadable model file %s", gim, exc_info=True)
-    config, skeleton = library.index.read(config_name), library.index.read(skeleton_name)
-    if config is None or skeleton is None or not clip_name:
+    config = library.index.read(config_name) if clip_name else None
+    skeleton = _skeleton(library, skeleton_name) if config is not None else None
+    if config is None or skeleton is None:
         return None
     try:
         animations = {
@@ -955,10 +1180,33 @@ def prop_clip(library, gim: str, clip_name: str):
 
     try:
         _path, data = read_animation_data(read, folder, ntpath.basename(file).rsplit(".", 1)[0])
-        return neox_anim.Clip(clip_name, neox_anim.Animation(data), neox_anim.Skeleton(skeleton[0]))
+        return neox_anim.Clip(clip_name, neox_anim.Animation(data), skeleton)
     except Exception:
         get_logger().debug("Could not read the clip %s of %s", clip_name, stem, exc_info=True)
         return None
+
+
+def _skeleton(library, path, data=None):
+    """
+    The parsed skeleton of a path, read and parsed once per library (clips only read it): the character's for every
+    pose, a prop's for each pose it plays in. data: its bytes, when already read.
+    """
+    from core.npk import neox_anim
+
+    with _SKELETON_LOCK:
+        kept = cache_of(library, "_skeletons", 49)
+        key = path.lower()
+        if key not in kept:
+            if data is None:
+                found = library.index.read(path)
+                data = found[0] if found else None
+            if data is None:
+                return None
+            kept[key] = neox_anim.Skeleton(data)
+        return kept[key]
+
+
+_SKELETON_LOCK = threading.RLock()  # pieces and poses load on several threads
 
 
 def load_pose_clip(library, sex: str, clip_name: str):
@@ -977,7 +1225,155 @@ def load_pose_clip(library, sex: str, clip_name: str):
         found = library.index.read(path)
         return found[0] if found else None
 
-    return character_anim.load_clip(read, sex, clip_name, character_anim.load_skeleton(read, sex))
+    skeleton = _skeleton(library, character_anim.RIGS[sex]["skeleton"])
+    if skeleton is None:
+        raise FileNotFoundError(character_anim.RIGS[sex]["skeleton"])
+    return character_anim.load_clip(read, sex, clip_name, skeleton)
+
+
+FLOW_TEXTURES = ("FlowLightMaskTex", "FlowLightNoiseTex")  # the flow light's moving pattern and its noise
+
+
+def save_flow_textures(library, items, folder, report) -> int:
+    """
+    The flow-light pictures (the pattern that moves over an outfit, and its noise) of every part that has the effect,
+    as PNGs named after the game's files in folder. Returns how many were written.
+    """
+    import os
+
+    done: dict[str, bool] = {}
+    for item in items:
+        for part in item.get("parts") or ():
+            shading = part.get("shading")
+            if not shading or "FLOW_LIGHT_ENABLE" not in shading.get("switches", ()):
+                continue
+            for name in FLOW_TEXTURES:
+                path = (shading.get("textures") or {}).get(name)
+                if not path or path.lower() in done:
+                    continue
+                image = _read_texture(library, path)
+                done[path.lower()] = image is not None
+                if image is None:
+                    report.append(f"Flow light: {path} is not in the game files")
+                    continue
+                os.makedirs(folder, exist_ok=True)
+                stem = path.replace("/", "\\").rsplit("\\", 1)[-1].rsplit(".", 1)[0]
+                image.save(os.path.join(folder, re.sub(r'[<>:"/\\|?*\s]+', "_", stem) + ".png"))
+    return sum(done.values())
+
+
+def save_flow_effects(library, items, folder, report) -> int:
+    """For a PMX: each flow-light part as a ray-mmd material (material_<name>.fx) with its pictures; returns the count."""
+    import os
+    from core.mesh_converter.mme_flow import flow_ray_material
+    from core.mesh_converter.model_export import face_ranges
+    from core.npk.cartoon_shading import DEFAULTS
+
+    pictures: dict[str, str | None] = {}
+
+    def picture(path):  # the PNG's name in the ray folder, or "" when the game has no such picture
+        if path.lower() not in pictures:
+            image = _read_texture(library, path)
+            name = None
+            if image is not None:
+                stem = path.replace("/", "\\").rsplit("\\", 1)[-1].rsplit(".", 1)[0]
+                name = re.sub(r'[<>:"/\\|?*\s]+', "_", stem) + ".png"
+                image.save(os.path.join(ray_folder(folder), name))
+            else:
+                report.append(f"Flow light: {path} is not in the game files")
+            pictures[path.lower()] = name
+        return pictures[path.lower()] or ""
+
+    done = []
+    for item in items:
+        mesh, parts = item.get("mesh"), item.get("parts") or ()
+        if mesh is None or not parts:
+            continue
+        ranges = face_ranges(mesh)
+        stem = re.sub(r"\.(mesh|gim)$", "", item["name"], flags=re.I)
+        for number, part in enumerate(parts[: len(ranges)]):
+            shading = part.get("shading") or {}
+            switches, textures = shading.get("switches", ()), shading.get("textures") or {}
+            if "FLOW_LIGHT_ENABLE" not in switches or not all(textures.get(n) for n in FLOW_TEXTURES):
+                continue
+            values = {**DEFAULTS, **(shading.get("values") or {})}
+            pattern, noise = (picture(textures[n]) for n in FLOW_TEXTURES)
+            if not (pattern and noise):
+                continue
+            glows = "EMISSION_ENABLE" in switches and textures.get("EmissionTex")
+            glow = picture(textures["EmissionTex"]) if glows else ""
+            material = stem if len(ranges) == 1 else f"{stem}_{number}"
+            if material in done:
+                continue
+            done.append(material)
+            name = re.sub(r'[<>:"/\\|?*\s]+', "_", material)
+            ray = ray_folder(folder)
+            with open(os.path.join(ray, f"material_{name}.fx"), "w", encoding="utf-8", newline="\r\n") as file:
+                file.write(flow_ray_material(material, values, pattern, noise, glow))
+    if done:
+        where = os.path.join(os.path.basename(folder), RAY_FOLDER)
+        report.append(
+            f"Moving outfit light for ray-mmd: in {where}, give each of the materials {', '.join(done)} the "
+            "material_*.fx named after it in ray's MaterialMap tab (keep the folder together; it can go anywhere)."
+        )
+    return len(done)
+
+
+RAY_FOLDER = "ray_materials"  # the export's ray-mmd materials, with NeoXtractor's copy of ray's shared code
+
+
+def ray_folder(folder) -> str:
+    """The export's ray-mmd folder in folder, with ray_common's shared code and its licence (written once)."""
+    import os
+    from core.mesh_converter.ray_common import COMMON, FILE_NAME, LICENSE, LICENSE_NAME
+
+    ray = os.path.join(folder, RAY_FOLDER)
+    os.makedirs(ray, exist_ok=True)
+    for name, text in ((FILE_NAME, COMMON), (LICENSE_NAME, LICENSE)):
+        if not os.path.isfile(os.path.join(ray, name)):
+            with open(os.path.join(ray, name), "w", encoding="ascii", newline="\r\n") as file:
+                file.write(text)
+    return ray
+
+
+def save_lens_effects(library, items, folder, report) -> int:
+    """For a PMX: each moving lens (eye_lens) as a ray-mmd material with its iris, pattern and mask; returns the count."""
+    import os
+    from core.mesh_converter.mme_lens import ray_material
+
+    done, eyes = set(), []
+    for item in items:
+        for part in item.get("parts") or ():
+            lens = part.get("lens")
+            if not lens:
+                continue
+            eyes.append(item["name"])
+            if lens["name"] in done:
+                continue
+            pattern = _read_texture(library, lens["pattern"])
+            ring = _read_texture(library, lens["ring"]) if lens["ring"] else None
+            if pattern is None:
+                report.append(f"Moving lens: {lens['pattern']} is not in the game files")
+                continue
+            done.add(lens["name"])
+            ray = ray_folder(folder)
+            names = {key: f"{lens['name']}_{key}.png" for key in ("iris", "pattern", "ring")}
+            lens["base"].save(os.path.join(ray, names["iris"]))
+            pattern.save(os.path.join(ray, names["pattern"]))
+            if ring is not None:
+                ring.save(os.path.join(ray, names["ring"]))
+            ring_name = names["ring"] if ring is not None else ""
+            material = os.path.join(ray, f"material_{lens['name']}.fx")
+            with open(material, "w", encoding="utf-8", newline="\r\n") as file:
+                file.write(ray_material(lens["layers"], names["iris"], names["pattern"], ring_name))
+    if done:
+        where, eye_list = os.path.join(os.path.basename(folder), RAY_FOLDER), ", ".join(dict.fromkeys(eyes))
+        report.append(
+            f"Moving lens for ray-mmd: in {where}, give the eye material(s) ({eye_list}) the "
+            "material_*_lens*.fx named after them in ray's MaterialMap tab (keep the folder together; it can go "
+            "anywhere)."
+        )
+    return len(done)
 
 
 def _read_texture(library, texture):
@@ -997,11 +1393,10 @@ def _read_texture(library, texture):
     return None
 
 
-def _mvar_textures(library, path, texture) -> dict[str, str] | None:
+def _mvar_variant(library, path, texture) -> dict[str, dict] | None:
     """
-    {material name (lower case): Tex0} of the colour variant in the model's .mvar that uses `texture`, or None.
-    A variant can give each material its own texture (a coat on one sheet, sleeves on another, a tassel on a
-    third); materials a variant leaves out keep their own.
+    {material (lower case): {setting: value}} of the .mvar colour variant using `texture`, or None. Settings it
+    leaves out keep the material's own.
     """
     import json
 
@@ -1018,23 +1413,30 @@ def _mvar_textures(library, path, texture) -> dict[str, str] | None:
     except ValueError:
         return None
     wanted = texture.replace("/", "\\").lower()
-    variants: dict[str, dict[str, str]] = {}
+    variants: dict[str, dict[str, dict]] = {}
     first: dict[str, str] = {}  # variant -> its first material's Tex0, as _wardrobe names it
     for name, material in materials.items() if isinstance(materials, dict) else ():
         if not isinstance(material, dict):
             continue
         columns = [
-            column[1] if isinstance(column, list) and len(column) > 1 else "" for column in material.get("columns", [])
+            str(column[1]) if isinstance(column, list) and len(column) > 1 else ""
+            for column in material.get("columns", [])
         ]
-        if "uniform_Tex0" not in columns:
-            continue
-        column = str(columns.index("uniform_Tex0"))
         for number, variant in (material.get("variants") or {}).items():
             values = variant[1] if isinstance(variant, list) and len(variant) > 1 else {}
-            tex = values.get(column) if isinstance(values, dict) else None
-            if isinstance(tex, str) and tex:
-                variants.setdefault(str(number), {})[str(name).lower()] = tex.replace("/", "\\")
-                first.setdefault(str(number), tex.replace("/", "\\").lower())
+            if not isinstance(values, dict):
+                continue
+            settings = {
+                column.removeprefix("uniform_"): values[str(place)]
+                for place, column in enumerate(columns)
+                if column.startswith("uniform_") and values.get(str(place)) not in (None, "")
+            }
+            tex = settings.pop("Tex0", None)
+            if isinstance(tex, str):
+                settings["Tex0"] = tex.replace("/", "\\")
+                first.setdefault(str(number), settings["Tex0"].lower())
+            if settings:
+                variants.setdefault(str(number), {})[str(name).lower()] = settings
     # the variant _wardrobe took this texture from (its first material's Tex0); a recolour, so not variant 0
     # when another one matches too
     matching = sorted((number for number, tex in first.items() if tex == wanted), key=lambda n: (n == "0", n))
@@ -1043,14 +1445,13 @@ def _mvar_textures(library, path, texture) -> dict[str, str] | None:
 
 def incomplete_remake(library, gim) -> bool:
     """
-    A remade model whose new files are only partly installed: its colour variants have no .mvar and its .gim
-    asks for more materials than its .mtg defines (the new mesh arrived, the new material and textures did
-    not), so the old texture lands on the new UV layout. Only checked for models with colour-variant rows.
+    A remade model only partly installed: no .mvar for its colour variants and more materials in the .gim than in
+    the .mtg (old textures on the new UVs). Checked only for models with colour-variant rows.
     """
     import xml.etree.ElementTree as ET
 
     stem = gim.rsplit(".", 1)[0]
-    if library.index.read(stem + ".mvar") is not None:
+    if library.index.locate(stem + ".mvar") is not None:
         return False
     found = library.index.read(gim)
     if found is None:
@@ -1082,7 +1483,7 @@ def _recolour(library, items, texture, report, path=None):
     """
     texture = texture.replace("/", "\\")
     stem = texture.rsplit("\\", 1)[-1].rsplit(".", 1)[0].lower()
-    by_material = _mvar_textures(library, path, texture) if path else None
+    by_material = _mvar_variant(library, path, texture) if path else None
     if by_material:
         images: dict[str, object] = {}
         swapped = 0
@@ -1090,7 +1491,9 @@ def _recolour(library, items, texture, report, path=None):
             if item.get("body_piece"):
                 continue
             for part in item["parts"]:
-                tex = by_material.get(str(part.get("material") or "").lower())
+                settings = by_material.get(str(part.get("material") or "").lower(), {})
+                part["shading"] = with_settings(part.get("shading"), settings)
+                tex = settings.get("Tex0")
                 if tex is None:
                     continue
                 if tex.lower() not in images:
@@ -1157,11 +1560,101 @@ def prop_clips(row) -> frozenset:
     return frozenset(names)
 
 
+def effect_models(read, path) -> list[str]:
+    """
+    The models of an effect made only of animated models (Model nodes with a .gim and an AnimName), else []: shown
+    as props of the pose, since as effect meshes they would stay in their rest pose.
+    """
+    import xml.etree.ElementTree as ET
+
+    data = read(path)
+    try:
+        root = ET.fromstring(data) if data else None
+    except ET.ParseError:
+        return []
+    nodes = list(root) if root is not None else []
+    models = [str(node.get("ModelName") or "").replace("/", "\\") for node in nodes]
+    if not nodes or any(
+        node.tag != "Model" or not node.get("AnimName") or not model.lower().endswith(".gim")
+        for node, model in zip(nodes, models)
+    ):
+        return []
+    return models
+
+
+def attachment_effects(tables, ids, sex, clip, named_only=False) -> list[tuple[int, str, str]]:
+    """
+    [(attachment id, .sfx, rig socket)] of the effects a worn piece's socket_list rows hang on the character, for
+    the wearer's sex and only in the clips a row names (none: always). logic_type 3 (random) shows its likeliest
+    one; 15 (several pieces) brings each .sfx. named_only: only rows that name the clip.
+    """
+    if not ids:
+        return []
+    try:
+        table = tables.keyed_rows("attachments")
+    except Exception:
+        return []
+    limit = 2 if sex == "female" else 1
+    clip = (clip or "").lower()
+    found = []
+    for number in ids:
+        row = table.get(number) if isinstance(number, int) else None
+        if not isinstance(row, dict) or row.get("sex_limit") not in (None, 0, limit):
+            continue
+        params = list(row.get("logic_params") or ())
+        names = {name.lower() for name in (params[1] if len(params) > 1 and isinstance(params[1], list) else ())
+                 if isinstance(name, str)}
+        if (names or named_only) and clip not in names:
+            continue
+        socket = str(row.get("socket") or "")
+        path = str(row.get("path") or "")
+        effects = []
+        if path.lower().endswith(".sfx"):
+            effects.append((path, socket))
+        elif row.get("logic_type") == 3:
+            weighted = [entry for value in params[2:] if isinstance(value, list) for entry in value
+                        if isinstance(entry, list) and len(entry) == 2 and str(entry[1]).lower().endswith(".sfx")]
+            if weighted:
+                effects.append((str(max(weighted, key=lambda entry: entry[0])[1]), socket))
+        elif row.get("logic_type") == 15:
+            effects += [(str(value[0]), str(value[1])) for value in params[2:]
+                        if isinstance(value, list) and len(value) == 2 and str(value[0]).lower().endswith(".sfx")]
+        found += [(number, sfx.replace("/", "\\"), place) for sfx, place in effects if place]
+    return found
+
+
+def _socket_triggers(library, path) -> dict:
+    """
+    {socket: frozenset of clips} for the sockets an outfit's own .gim keeps hidden (MustShow false) and shows only
+    when its Triggers name them in a clip (Type 4); sockets no trigger names are left out.
+    """
+    import xml.etree.ElementTree as ET
+
+    if not path:
+        return {}
+    found = library.index.read(path.rsplit(".", 1)[0] + ".gim")
+    try:
+        root = ET.fromstring(found[0]) if found is not None else None
+    except ET.ParseError:
+        return {}
+    if root is None:
+        return {}
+    table = root.find("Sockets")
+    hidden = {s.get("Name") for s in (table if table is not None else []) if s.get("MustShow") not in ("true", "1")}
+    clips: dict[str, set] = {}
+    triggers = root.find("Triggers")
+    for clip in triggers if triggers is not None else []:
+        for trigger in clip.iter("trigger"):
+            name = trigger.get("SocketName")
+            if trigger.get("Type") == "4" and name in hidden:
+                clips.setdefault(name, set()).add(clip.tag.lower())
+    return {name: frozenset(found) for name, found in clips.items()}
+
+
 def attachment_items(library, path, sockets, report, sex=None):
     """
-    The extra pieces the game hangs on rig sockets for an outfit: sockets is the dress row's socket_list (ids in
-    the attachments table, each a model and a socket), e.g. the fur shawl of male_clothes_199_hgmdal on 199_pijian.
-    A piece the game shows only during some clips (the doll of idle_276_sylg) carries them as "clips".
+    The extra pieces an outfit hangs on rig sockets (sockets: the dress row's attachment ids). A piece shown only
+    in some clips carries them as "clips".
     """
     from core.npk import accessory_sockets
     from core.npk.stage_export import StageLoader
@@ -1177,6 +1670,7 @@ def attachment_items(library, path, sockets, report, sex=None):
     sockets = accessory_sockets.for_library(library)
     socket_table, rest = sockets.sockets(sex), sockets.rest(sex)
     loader = StageLoader(library.index, max_texture_size=8192)
+    triggered = _socket_triggers(library, path)
     pieces = []
     for number in ids:
         row = table.get(number)
@@ -1202,8 +1696,14 @@ def attachment_items(library, path, sockets, report, sex=None):
             "parts": [dict(part) for part in model[1]],
             "attach": {"gim": gim, "bone": bone, "offset": offset, "tag": name},
         }
-        if prop_clips(row):
-            piece["clips"] = prop_clips(row)
+        clips = prop_clips(row)
+        if row.get("socket") in triggered:
+            # the outfit's .gim hides this socket and shows it only in the clips its Triggers name: Poltergeist's
+            # Parade's balloons are in the row's idle_ppg but not in the gim's, and the game's idle has none
+            clips = (clips or triggered[row["socket"]]) & triggered[row["socket"]]
+            clips = clips or frozenset({"-"})
+        if clips:
+            piece["clips"] = clips
         pieces.append(piece)
     report.extend(line for line in loader.report if "material taken from" not in line)
     return pieces
@@ -1211,10 +1711,8 @@ def attachment_items(library, path, sockets, report, sex=None):
 
 def load_wardrobe_items(library, path, report, texture=None, sockets=(), sex=None):
     """
-    A wardrobe piece as export items; an outfit brings the body piece it is worn with (<outfit>_body.gim) and
-    the pieces its dress row hangs on sockets (sockets: the wardrobe entry's attachment ids). sex: the wearer's,
-    whose rig the socketed pieces hang on (brooches live in the girl folder for both sexes); by default the file's.
-    A ("flip",) entry in sockets hangs an earring or brooch on the other side, as the game's flip button does.
+    A wardrobe piece as export items, with an outfit's body piece and socketed pieces (sockets: attachment ids; a
+    ("flip",) entry puts an earring or brooch on the other side). sex: the wearer's rig (default: the file's).
     """
     import xml.etree.ElementTree as ET
     from core.npk.stage_export import StageLoader
@@ -1223,6 +1721,8 @@ def load_wardrobe_items(library, path, report, texture=None, sockets=(), sex=Non
     special = {entry[0]: tuple(entry) for entry in sockets if isinstance(entry, (tuple, list)) and entry}
     sockets = [entry for entry in sockets if not isinstance(entry, (tuple, list))]  # the IDs of the attachments
     if "pet" in special:
+        if texture:  # one of its colours (an .mvar variant)
+            items = _recolour(library, items, texture, report, path)
         return _pet_items(library, items, special["pet"], sex or "female", report)
     if is_owl(path):
         return _owl_on_root(library, items, path, sex or "female", report)
@@ -1256,16 +1756,12 @@ def load_wardrobe_items(library, path, report, texture=None, sockets=(), sex=Non
 
 
 def _body_piece(library, path, texture=None) -> str | None:
-    """
-    The .gim of the body piece an outfit is worn with: <outfit>_body.gim, else the one of the colour worn
-    (the Keeper uniform's colours are models of their own: male_clothes_15_01_kuidiqi_body.gim), else the one in
-    the outfit's folder.
-    """
+    """The outfit's body piece: <outfit>_body.gim, else the worn colour's, else the one in its folder."""
     candidates = [path.rsplit(".", 1)[0] + "_body.gim"]
     if texture:
         candidates.append(texture.rsplit(".", 1)[0] + "_body.gim")
     for candidate in candidates:
-        if library.index.read(candidate) is not None:
+        if library.index.locate(candidate) is not None:  # only whether it is there: it is read once, later
             return candidate
     folder = path.rsplit("\\", 1)[0].lower() + "\\"
     in_folder = sorted(
@@ -1322,6 +1818,23 @@ def dress_wardrobe_items(items, skin):
     return output
 
 
+def item_shading(item, skin, tone, face=False):
+    """
+    Each part's shading (cartoon_shading, or None) as worn. skin: the face's shading (None: plain), tone: the skin
+    tone's settings, face: whether the item is the face. The body keeps its own material apart from the tone.
+    """
+    is_face = face and re.match(r"(fe)?male_body_\d+", item["name"].lower()) is not None
+    output = []
+    for part in item["parts"]:
+        shading = part.get("shading")
+        if is_face:
+            shading = with_settings(skin, tone)
+        elif shading is not None and shading["shader"] == "cartoon_face" and part.get("texture") == "skin.png":
+            shading = with_settings(shading, tone) if skin is not None else None
+        output.append(shading)
+    return output
+
+
 def hair_original(hair_data, hair):
     """The hairstyle's own texture (PIL) for its cut-out edges, cached."""
     originals = hair_data["originals"]
@@ -1352,6 +1865,32 @@ def bake_hair(hair_data, hair_choice, notes):
     except Exception as exc:
         notes.append(f"Hair dye: {exc}")
         return None
+
+
+def hair_with_preset(hair, number: int):
+    """A basic hairstyle in one of its preset colours (unchanged when it has no such colour)."""
+    presets = hair.get("presets") or ()
+    if not 0 <= number < len(presets):
+        return hair
+    preset = presets[number]
+    return dict(hair, mesh=preset["mesh"], preset_texture=preset["texture"], preset=number)
+
+
+def hair_is(hair, saved) -> bool:
+    """Whether this hairstyle is the saved one: its model (in any of its preset colours) or its folder."""
+    meshes = [preset["mesh"] for preset in hair.get("presets") or ()]
+    return saved is not None and saved in (hair.get("mesh"), hair.get("folder"), *meshes)
+
+
+def saved_preset(hair, saved, number) -> int:
+    """
+    The preset colour of a saved hairstyle. number is None in looks saved without it: then it is the colour whose
+    model was saved, or the first when all the colours share one model.
+    """
+    meshes = [preset["mesh"] for preset in hair.get("presets") or ()]
+    if isinstance(number, int) and 0 <= number < len(meshes):
+        return number
+    return meshes.index(saved) if saved in meshes else 0
 
 
 def hair_preset_colors(library, hair) -> list[str]:
@@ -1401,11 +1940,7 @@ EXTRA_SKIN_TONES = (49,)
 
 
 def skin_icons(library) -> dict[str, dict[int, tuple[int, str]]]:
-    """
-    Per sex: the face's skin variant number (model_mtg_id) -> (order in the game's list, swatch sprite), for the
-    tones the game's creator offers (is_default_skin) and EXTRA_SKIN_TONES. The old first set (pic_chuangjue_fuse_*)
-    and the other exclusive tones are left out.
-    """
+    """Per sex: skin variant (model_mtg_id) -> (order, swatch sprite) for the offered tones and EXTRA_SKIN_TONES."""
     result: dict[str, dict[int, tuple[int, str]]] = {"male": {}, "female": {}}
     try:
         for row in library.tables.keyed_rows("face_skincolor").values():
@@ -1425,9 +1960,8 @@ TRAIT_KEYS = ("yifu_qd", "yifu_zc", "yifu_jx", "jiaju_dunhuang", "yifu_ccgb", "y
 
 def face_presets(library, faces, files) -> list[dict]:
     """
-    The face presets the game shows (role_face, in its order): {key "<folder>|<shape .mb or ''>", name, icon}, named
-    and pictured by their own item ("Basic Face Shape-5", image/face/faces/<face>_<shape>_192.png). Then the faces
-    and shape files it never offers, so they stay reachable.
+    The face presets in the game's order (role_face): {key "<folder>|<shape .mb or ''>", name, icon}, then the
+    faces and shapes it never offers.
     """
     presets, seen = [], set()
 
@@ -1460,6 +1994,8 @@ def face_presets(library, faces, files) -> list[dict]:
         )
     except Exception:
         rows, models, english, item_of = [], {}, {}, {}
+    from core.npk.game_tables import local_name
+
     for row in rows:
         folder = folder_of.get(str(models.get(row.get("shape_id")) or "").lower())
         if folder is None:
@@ -1485,6 +2021,7 @@ def face_presets(library, faces, files) -> list[dict]:
             {
                 "key": key,
                 "name": f"{title}  ·  {stem}" if title else stem,
+                "local": local_name(tables, item, stem) if title else None,
                 "icon": icon,
                 "rarity": rarity,
                 "traits": traits,
@@ -1544,11 +2081,7 @@ def face_folder_of(path: str | None) -> str | None:
 
 
 def without_old_eye_faces(mesh_paths):
-    """
-    Leave out <face>_all_jr.mesh when the folder has its plain face mesh: male_body_01 / 02 and female_body_01
-    keep an older copy of the face with one-piece eyeballs built in (painted from the face texture), which
-    would cover the separate eyes and their iris texture.
-    """
+    """Leave out <face>_all_jr.mesh (an old face with built-in eyeballs) when the plain face mesh is there."""
     lowered = {p.lower() for p in mesh_paths}
     kept = []
     for path in mesh_paths:
@@ -1615,7 +2148,7 @@ def load_face_items(library, mesh_paths, files, shape_path, report, progress=Non
     return items
 
 
-_HALVES: dict[int, tuple] = {}
+_HALVES: dict[int, tuple] = Bounded(33)
 
 
 def _halves(mesh):
@@ -1624,8 +2157,6 @@ def _halves(mesh):
 
     found = _HALVES.get(id(mesh))
     if found is None or found[0] is not mesh:
-        if len(_HALVES) > 32:
-            _HALVES.clear()
         found = _HALVES[id(mesh)] = (mesh, face_makeup.split_by_side(mesh))
     return found[1]
 
@@ -1665,10 +2196,15 @@ def dress_face_items(library, items, sex, face, look, baked, eye, brow):
             eye_meshes += 1
             right = isinstance(eye, tuple) and "_eye_r_" in lower
             iris = (eye[1] if right else eye[0]) if isinstance(eye, tuple) else eye
+            lens = eye_lens(library, look, right)
             for part in item["parts"]:
                 part["image"] = iris
                 part["texture"] = f"{face}_makeup_eye{'_r' if right else ''}.png"
                 part["material"] = f"{part.get('material') or 'eye'}_makeup"
+                if lens is not None:  # drawn moving: in the 3D view, and by an MME effect beside a PMX
+                    part["lens"] = dict(lens, name=f"{face}_lens{'_r' if right else ''}", look=look, right=right)
+                    if part.get("shading") is not None:
+                        part["shading"] = with_lens(part["shading"], lens, lens["base"])
         if not is_face:
             output.append(item)
             continue
@@ -1692,6 +2228,28 @@ def dress_face_items(library, items, sex, face, look, baked, eye, brow):
             output.append({"name": f"{item['name']}_{side}", "mesh": half, "parts": parts})
     output += pupil_items(library, look, [i for i in output if re.search(r"_eye_(l|r)_", i["name"].lower())], sex, face)
     return output, eye_meshes
+
+
+_LENS_BASES: dict = {}
+
+
+def eye_lens(library, look, right=False) -> dict | None:
+    """
+    The look's moving lens (MakeupLibrary.lens_layers) with "base": the iris baked without its pattern, or None.
+    The last few irises are kept: a look changes often.
+    """
+    lens = library.lens_layers(look, right)
+    if lens is None:
+        return None
+    key = (id(library), look.eyetype.id, look.eyecolor.id if look.eyecolor is not None else None, right)
+    if key not in _LENS_BASES:
+        base = library.bake_eye(look, right=right, pattern=False)
+        if base is None:
+            return None
+        while len(_LENS_BASES) >= 4:
+            del _LENS_BASES[next(iter(_LENS_BASES))]
+        _LENS_BASES[key] = base
+    return dict(lens, base=_LENS_BASES[key])
 
 
 _PUPIL_MODELS: dict = {}
@@ -1723,10 +2281,8 @@ def face_sockets(library, sex, face) -> dict:
 
 def pupil_items(library, look, eyes, sex=None, face=None) -> list:
     """
-    The small model some iris patterns hang on the pupils (face_eyetype.eye_bind_model, e.g. Stellar Gaze's star
-    tongkong_02), one per eye, on the sockets the row names (eye_bind_param: tongkong_l / tongkong_r). The face's
-    <face>_all.gim hangs those on the eye bones; the model goes on the eye bone, so it follows the eye and the
-    face shape. Faces without the sockets get it at the front centre of the eye mesh.
+    The small model some iris patterns hang on each pupil (eye_bind_model on the eye_bind_param sockets of the
+    face's eye bones), else at the front centre of the eye mesh.
     """
     path = (look.eyetype.row.get("eye_bind_model") if look.eyetype is not None else None) or ""
     if not path or not eyes:

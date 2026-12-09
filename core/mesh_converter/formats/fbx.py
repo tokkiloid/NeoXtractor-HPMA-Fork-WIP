@@ -33,6 +33,7 @@ from typing import Any
 
 import numpy as np
 
+from core.mesh_converter.model_export import face_ranges
 from core.mesh_loader import MeshData
 
 NAME = "Kaydara (FBX) Format"
@@ -222,19 +223,6 @@ def _unique_names(names: list[str], fallback: str = "bone") -> list[str]:
     return result
 
 
-def _face_ranges(mesh: MeshData, faces: int) -> list[int]:
-    """Face count of each sub-mesh (mesh.mesh rows: vertex count, face count, ...); all faces when there are none."""
-    counts = [int(part[1]) for part in mesh.mesh] if mesh.mesh else [faces]
-    result, used = [], 0
-    for count in counts:
-        count = max(0, min(count, faces - used))
-        result.append(count)
-        used += count
-    if used < faces:
-        result[-1] += faces - used
-    return result
-
-
 def _biped_parents() -> dict[str, tuple[str, ...]]:
     """Biped bone -> its parent in a standard 3ds Max biped chain (first one present wins)."""
     chain = {
@@ -379,14 +367,44 @@ _KTIME = 46186158000  # FBX time units a second
 _KEY_LINEAR = 1 << 2  # KeyAttrFlags: linear interpolation (every frame is keyed)
 
 
+def _held(frames: np.ndarray, whole: np.ndarray) -> np.ndarray:
+    """frames, with each that is not whole replaced by the last whole one before it, else by the first after it."""
+    if whole.all() or not whole.any():
+        return frames
+    last = np.maximum.accumulate(np.where(whole, np.arange(len(whole)), -1))
+    return frames[np.where(last < 0, whole.argmax(), last)]
+
+
+def _turns(basis: np.ndarray):
+    """
+    (the (frames, 3, 3) basis without its scale, the scales). Where it is shrunk to nothing (as games hide a prop),
+    the scale is 0 and it stays turned as it last was: the basis no longer tells.
+    """
+    scales = np.linalg.norm(basis, axis=1)
+    whole = (scales > 1e-9).all(axis=1)
+    scales[np.linalg.det(basis) < 0, 0] *= -1
+    turns = basis / np.where(whole[:, None], scales, 1.0)[:, None, :]
+    if not whole.any():
+        turns = np.repeat(np.eye(3)[None], len(basis), 0)
+    return _held(turns, whole), scales
+
+
+def _local_frames(parent: np.ndarray, world: np.ndarray, rest: np.ndarray) -> np.ndarray:
+    """
+    The (frames, 4, 4) world matrices from the parent's. While the parent is shrunk to nothing, its children are too,
+    wherever they are in it: they keep their last place, or rest when it always is.
+    """
+    whole = (np.linalg.norm(parent[:, :3, :3], axis=1) > 1e-9).all(axis=1)
+    if not whole.any():
+        return np.repeat(rest[None], len(world), 0)
+    local = np.linalg.inv(np.where(whole[:, None, None], parent, np.eye(4))) @ world
+    return _held(local, whole)
+
+
 def _decompose_frames(matrices: np.ndarray):
     """(translations, XYZ eulers in degrees, scales) of a (frames, 4, 4) stack, kept continuous frame to frame."""
     translations = matrices[:, :3, 3]
-    basis = matrices[:, :3, :3]
-    scales = np.linalg.norm(basis, axis=1)
-    scales[scales == 0] = 1.0
-    scales[np.linalg.det(basis) < 0, 0] *= -1
-    r = basis / scales[:, None, :]
+    r, scales = _turns(matrices[:, :3, :3])
     sy = np.clip(-r[:, 2, 0], -1.0, 1.0)
     ry = np.arcsin(sy)
     locked = np.abs(sy) >= 0.999999
@@ -459,7 +477,9 @@ def _scale_twins(names: list[str], binds: list, parents: list[int], sampled):
         if i not in has_children or np.ptp(norms, axis=1).max() <= 1e-4:
             continue
         chain[i] = worlds[i].copy()
-        chain[i][:, :3, :3] /= norms[:, None, :]
+        chain[i][:, :3, :3] = _held(
+            worlds[i][:, :3, :3] / np.maximum(norms, 1e-9)[:, None, :], (norms > 1e-9).all(axis=1)
+        )
         names.append(names[i] + "_scale")
         binds.append(binds[i])
         parents.append(i)
@@ -488,8 +508,8 @@ def _add_animation(objects, connections, count, new_id, bone_ids, binds, parents
     count("AnimationLayer")
     for i, bone_id in enumerate(bone_ids):
         parent = parents[i]
-        local = worlds[i] if parent == -1 else np.linalg.inv(worlds[parent]) @ worlds[i]
         rest = binds[i] if parent == -1 else np.linalg.inv(binds[parent]) @ binds[i]
+        local = worlds[i] if parent == -1 else _local_frames(worlds[parent], worlds[i], rest)
         if np.allclose(local, rest[None], atol=1e-6):
             continue  # holds its bind pose: no curves
         for prop, values in zip(("Lcl Translation", "Lcl Rotation", "Lcl Scaling"), _decompose_frames(local)):
@@ -545,7 +565,7 @@ def convert_scene(
         if flip_uv:
             uvs[:, 1] = 1.0 - uvs[:, 1]
     all_faces = np.asarray(mesh.face, dtype=np.int64).reshape(-1, 3)
-    ranges = _face_ranges(mesh, len(all_faces))
+    ranges = face_ranges(mesh)
     if materials is None or len(materials) != len(ranges):
         materials = [{"part_name": f"NeoXMesh_{n}" if len(ranges) > 1 else "NeoXMesh"} for n in range(len(ranges))]
 

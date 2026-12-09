@@ -32,6 +32,7 @@ The branch starts from NeoXtractor commit `e9b3cdb` (19 April 2026) and adds the
   `gui/windows/main_window.py` (now only hooks: archive openers for add-ons, archives that prepare themselves on the
   loading thread, and an error message when an archive can't be read; the Characters page and the same-name packs
   switch moved to `gui/widgets/characters_page.py`),
+  `gui/windows/settings_window.py` (the language setting),
   `gui/utils/viewer.py` (registers the newer audio and sound bank viewers),
   `gui/widgets/viewers/audio_viewer.py` (NeoXtractor's main-branch audio viewer; the info line also names the
   sound for HPMA), and the build setup: `main.spec` (packs the audio decoder's data), `.python-version` and
@@ -40,12 +41,25 @@ The branch starts from NeoXtractor commit `e9b3cdb` (19 April 2026) and adds the
 - Taken from NeoXtractor's main branch and modified: `core/mesh_converter/formats/fbx.py` (the binary FBX
   export by jaylac23, commit `cbb4d02`), changed to write this branch's mesh data and several pieces at once,
   each with its own material and texture, on one skeleton.
-- New: the Main Character Creator (`gui/widgets/face_makeup_*`, `core/npk/face_makeup.py`, `hair_dye.py`,
-  `accessory_sockets.py`, `game_tables.py`), character and animation exports (`core/mesh_converter/*`,
-  `gui/widgets/character_*`), the Animations, Stages and Scene Viewer pages, item names in the Characters
-  tab, the names of the game's sounds and the Audio page (`core/npk/wwise_names.py`,
-  `gui/widgets/audio_page.py`), speed-ups (`core/fast_*.py`,
-  `core/npk/metadata_cache.py`).
+- New: the Main Character Creator (`gui/widgets/face_makeup_*`, `creator_*`, `character_parts.py`, `look_scene.py`,
+  `flat_stage.py`, `core/npk/face_makeup.py`, `hair_dye.py`, `accessory_sockets.py`, `game_tables.py`) with its
+  Favourite book and pet colours; outfit and pose effects (`core/npk/sfx_effects.py`, `sfx_particles.py`,
+  `effect_shading.py`, `gui/widgets/effect_render.py`, `creator_effects.py`); character shading
+  (`core/npk/cartoon_shading.py`, `gui/widgets/cartoon_render.py`: our own shaders, written to match the game's
+  look); its Chinese texts (`core/language.py`, `language_zh.py`); character and animation exports
+  (`core/mesh_converter/*`, including the MME / ray-mmd materials in `mme_flow.py`, `mme_lens.py` and
+  `ray_common.py`, and `gui/widgets/character_*`); the file list as folders (`gui/widgets/folder_view.py`); the
+  Animations, Stages and Scene Viewer pages; item names in the Characters tab; the names of the game's sounds and the
+  Audio page (`core/npk/wwise_names.py`, `gui/widgets/audio_page.py`); speed-ups (`core/fast_*.py`,
+  `core/npk/metadata_cache.py`, `core/caches.py`).
+
+## Contributions
+
+- `core/npk/pose_effects.py` and the Creator's **Pose effects (source JSON)** export (`_export_pose_effects` in
+  `gui/widgets/creator_effects.py`) come from
+  [pull request 4](https://github.com/tokkiloid/NeoXtractor-HPMA-check/pull/4) by Cindy-Master. Changed here: the
+  rig is read once through `accessory_sockets.rig_root`, and the export lives with the Creator's other effects. The
+  pull request's Blender add-on and Three.js capture reference are not included.
 
 ## Third-party data
 

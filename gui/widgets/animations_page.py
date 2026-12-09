@@ -522,10 +522,10 @@ def install(window) -> None:
             )
             vmd.triggered.connect(lambda _checked=False: page._export("vmd"))
             menu.addSeparator()
-        action = menu.addAction("Export character animations (VMD / GLB)…")
+        action = menu.addAction("Export character animations (VMD / GLB / FBX)…")
         action.setToolTip(
             "Save the male / female character animations (dances, runs, idles, spells…) as VMD motions "
-            "for the exported PMX models, or as animated GLB files."
+            "for the exported PMX models, or as animated GLB or FBX files."
         )
 
         def open_export():

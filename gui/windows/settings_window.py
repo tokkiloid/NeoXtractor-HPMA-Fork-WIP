@@ -5,6 +5,7 @@ from typing import Any, cast, TYPE_CHECKING
 
 from PySide6 import QtGui, QtWidgets
 
+from core import language
 from gui.settings_manager import SettingsManager
 from gui.theme import ThemeManager
 from gui.widgets.color_triangle_widget import ColorTriangleWidget
@@ -94,6 +95,22 @@ class SettingsWindow(QtWidgets.QDialog):
         self.theme_description.setWordWrap(True)
         self.theme_description.setStyleSheet("color: gray; font-style: italic;")
         appearance_layout.addWidget(self.theme_description)
+
+        # The Main Character Creator's language (the rest of the app stays English)
+        language_layout = QtWidgets.QHBoxLayout()
+        # in both languages, so whoever reads either one finds it
+        language_layout.addWidget(QtWidgets.QLabel("Main Character Creator Language / 主角形象设计语言:", self))
+        self.language_combobox = QtWidgets.QComboBox(self)
+        for code, name in language.LANGUAGES.items():
+            self.language_combobox.addItem(name, code)
+
+        def set_language(index):
+            self._pending_changes[language.SETTING] = self.language_combobox.itemData(index)
+
+        self.language_combobox.activated.connect(set_language)
+        language_layout.addWidget(self.language_combobox)
+        language_layout.addStretch()
+        appearance_layout.addLayout(language_layout)
 
         # Update description when theme changes
         def update_theme_description():
@@ -198,6 +215,10 @@ class SettingsWindow(QtWidgets.QDialog):
 
         # Trigger theme description update
         self.theme_combobox.currentIndexChanged.emit(self.theme_combobox.currentIndex())
+
+        # Load language setting
+        saved = language.known(self._settings_manager.get(language.SETTING, "en"))
+        self.language_combobox.setCurrentIndex(self.language_combobox.findData(saved))
 
         # Load graphics settings
         backend = self._settings_manager.get("graphics.backend", QtWidgets.QRhiWidget.Api.Null.value)

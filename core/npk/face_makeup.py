@@ -10,10 +10,12 @@ from __future__ import annotations
 import copy
 import json
 import re
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 
 import numpy as np
 from core.logger import get_logger
+from core.npk.cartoon_shading import read_shading
 
 SEXES = {"male": 1, "female": 2}
 BLUSH_TYPES = ("blush_color", "face_decal_to_blush", "old_face_decal_to_blush")
@@ -31,6 +33,7 @@ class Option:
     rarity: int | None = None  # the item's rarity, 1 Basic ... 5 Mythic
     traits: tuple = ()  # the item's filter traits (game_tables.TRAITS keys)
     tags: tuple = ()  # the item's tags as the game shows them (item.item_tags)
+    local: str | None = None  # its name in the app's language (None: its English one)
 
 
 @dataclass
@@ -42,6 +45,7 @@ class Look:
     eyebrow: Option | None = None
     eyetype: Option | None = None  # eye meshes (*_eye_l / *_eye_r): iris pattern
     eyecolor: Option | None = None  # eye meshes: iris colour
+    flipped: bool = False  # a blush / face decal for one side of the face is on the other one
 
 
 def srgb_to_linear(c):
@@ -80,6 +84,7 @@ class MakeupLibrary:
         self._json: dict[str, dict] = {}
         self._rows: dict[str, dict] = {}
         self._images: dict[str, object] = {}
+        self._skin_shading: dict[str, dict | None] = {}
         self._english = None
         self._items = None
         self._manifest = None
@@ -202,6 +207,8 @@ class MakeupLibrary:
                 result["eyecolor"].append(
                     Option("eyecolor", row["id"], name, icon or f"image/face/eyes/eyescolor/{row.get('icon')}.png", row)
                 )
+        from core.npk.game_tables import local_name
+
         items, _english = self._names()
         sub_types = {
             "eyeshadow": (ITEM_SUB_TYPES["decal"], ITEM_SUB_TYPES["blush"]),
@@ -211,6 +218,7 @@ class MakeupLibrary:
         for kind, options in result.items():
             for option in options:
                 item = next((items[(sub, option.id)] for sub in sub_types[kind] if (sub, option.id) in items), None)
+                option.local = local_name(self.tables, item) if item else None
                 rarity = item.get("rarity") if item else None
                 option.rarity = rarity if rarity in (1, 2, 3, 4, 5) else None
                 tags = set(item.get("item_tags") or ()) if item else set()
@@ -228,20 +236,12 @@ class MakeupLibrary:
         right = self.bake_eye(look, report, right=True)
         return (left, right) if right is not None else left
 
-    def bake_eye(self, look: Look, report: list | None = None, right: bool = False):
-        """
-        The iris texture of the separate eye meshes (*_eye_l / *_eye_r) for the look's eye type and colour,
-        or None when the look sets neither. Animated iris patterns are baked at their first frame. right: the right
-        eye's colour of a two-coloured iris.
-        """
-        from PIL import Image
-
-        if look.eyetype is None and look.eyecolor is None:
-            return None
-        report = report if report is not None else []
+    def _eye_mask(self, look: Look):
         masks = self.mp("eye_mask_split")
         mask_key = str(int(look.eyetype.row.get("eye_mask_mat") or 1)) if look.eyetype is not None else "1"
-        mask = masks.get(mask_key) or masks.get("1")
+        return masks.get(mask_key) or masks.get("1")
+
+    def _eye_color(self, look: Look, right: bool = False):
         color_key = "1"
         if look.eyecolor is not None:
             row = look.eyecolor.row
@@ -252,7 +252,112 @@ class MakeupLibrary:
             for row in self.rows("face_eyecolor"):
                 if defaults and row.get("id") == defaults[0]:
                     color_key = str(row.get("eye_color"))
-        color = self.mp("eye_color_split").get(color_key)
+        return self.mp("eye_color_split").get(color_key)
+
+    def lens_layers(self, look: Look, right: bool = False) -> dict | None:
+        """
+        The look's iris pattern layers, to draw them moving as the game does (its DynamicPatternFunction):
+        {"pattern": path, "ring": path, "layers": ((kind, tiling, tiling 2, speed), (offset x, offset y, ring
+        channel, blend), (r, g, b)) for each of the four}, or None when none moves. Kinds: 0 spins, 1 spreads out
+        in rings, 2 scrolls (along the offset), 3 pulses between the two tilings. Some lenses carry moving
+        settings over an empty pattern picture: nothing moves, None.
+        """
+        if look.eyetype is None:
+            return None
+        mask, color = self._eye_mask(look), self._eye_color(look, right)
+        if not mask or not color or not mask[14]:
+            return None
+        layers, moving = [], False
+        for channel in range(4):
+            if not mask[5 + channel]:
+                layers.append(((0.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0), None))
+                continue
+            values = mask[20 + channel * 6 : 26 + channel * 6]
+            kind, tiling, tiling2, speed, offset_x, offset_y = (float(v or 0) for v in values)
+            moving = moving or (speed != 0 and (int(kind) != 2 or offset_x != 0 or offset_y != 0))
+            layers.append(
+                (
+                    (kind, tiling, tiling2, speed),
+                    (offset_x, offset_y, float(mask[44 + channel] or 0), float(color[2 + channel * 3] or 0)),
+                    tuple(float(v) for v in color[3 + channel * 3][:3]),
+                )
+            )
+        pattern = self.image(mask[14]) if moving else None
+        if pattern is None or not pattern.any():
+            return None
+        return {"pattern": mask[14], "ring": mask[15] or "", "layers": tuple(layers)}
+
+    def bake_eye(self, look: Look, report: list | None = None, right: bool = False, pattern: bool = True):
+        """
+        The iris texture of the separate eye meshes (*_eye_l / *_eye_r) for the look's eye type and colour,
+        or None when the look sets neither. Animated iris patterns are baked at their first frame; pattern=False
+        leaves them out (they are drawn moving over it, see lens_layers). right: the right eye's colour of a
+        two-coloured iris.
+        """
+        from PIL import Image
+
+        iris = self._iris(look, report, right)
+        if iris is None:
+            return None
+        albedo, alpha, mask, color = iris
+        if pattern:
+            albedo = self._lens_pass(albedo, mask, color, 0.0)
+        out = np.dstack([linear_to_srgb(albedo), alpha])
+        return Image.fromarray((np.clip(out, 0, 1) * 255 + 0.5).astype(np.uint8), "RGBA")
+
+    def lens_frames(self, look: Look, right: bool = False, step: float = 0.08, tick=None):
+        """
+        The moving lens as frames of the whole iris texture (PIL), step seconds apart, over the loop that best
+        brings its layers back to the start (lens_loop); None when nothing moves. Only the part of the texture
+        the pattern reaches is worked out again for each frame. tick(done, count), if given, is called after each
+        frame (it may raise to stop).
+        """
+        from PIL import Image
+
+        lens = self.lens_layers(look, right)
+        iris = self._iris(look, None, right) if lens is not None else None
+        if iris is None:
+            return None
+        albedo, alpha, mask, color = iris
+        height, width = albedo.shape[:2]
+        ring = self.image(mask[15])
+        ring = _resize(ring, width, height) if ring is not None else None
+        reach = np.zeros((height, width), bool)
+        for _motion, place, colour in lens["layers"]:
+            if colour is not None:
+                kind = int(place[2])
+                reach |= ring[..., kind - 1] > 0 if ring is not None and 1 <= kind <= 4 else True
+        rows, columns = np.nonzero(reach)
+        if not len(rows):
+            return None
+        top, bottom, left, right_edge = rows.min(), rows.max() + 1, columns.min(), columns.max() + 1
+        box = (slice(top, bottom), slice(left, right_edge))
+        still = np.dstack([linear_to_srgb(albedo), alpha])
+        still = (np.clip(still, 0, 1) * 255 + 0.5).astype(np.uint8)
+        frames = []
+        count = max(1, int(round(lens_loop(lens["layers"]) / step)))
+        prepared = self._lens_prepare((height, width), mask, box)
+        if prepared is None:
+            return None
+        inside = reach[box]  # only the pixels the pattern reaches, as one row (and in 32-bit floats: quicker)
+        pattern, ring, u, v = prepared
+        prepared = (pattern, *(np.asarray(a[inside], np.float32) for a in (ring, u, v)))
+        flat = np.asarray(albedo[box][inside], np.float32)
+        for number in range(count):
+            moved = self._lens_pass(flat, mask, color, number * step, None, prepared)
+            frame = still.copy()
+            frame[box[0], box[1]][inside, :3] = (np.clip(linear_to_srgb(moved), 0, 1) * 255 + 0.5).astype(np.uint8)
+            frames.append(Image.fromarray(frame, "RGBA"))
+            if tick is not None:
+                tick(number + 1, count)
+        return frames
+
+    def _iris(self, look: Look, report: list | None, right: bool):
+        """(colour before the lens's pattern, linear; alpha; its eye_mask_split row; its eye_color_split row)."""
+        if look.eyetype is None and look.eyecolor is None:
+            return None
+        report = report if report is not None else []
+        mask, color = self._eye_mask(look), self._eye_color(look, right)
         if not mask or not color:
             report.append("eye type / colour data not found")
             return None
@@ -292,31 +397,54 @@ class MakeupLibrary:
                 (color[gx_i], color[gy_i]),
             )
             src = src + (blend_color(src, tint, color[blend_i]) - src) * tint_mask[..., channel : channel + 1]
-        albedo = src  # TintAlbedoPower 0, TintAlbedoFactor 1
-        pattern = self.image(mask[14])  # dynamic iris patterns, first frame
-        if pattern is not None:
-            ring = self.image(mask[15])
-            ring = _resize(ring, width, height) if ring is not None else np.ones((height, width, 4))
-            for channel in range(4):
-                if not mask[5 + channel]:
-                    continue
-                dtype, tilling, tilling2, _speed, offset_x, offset_y = mask[20 + channel * 6 : 26 + channel * 6]
-                pu, pv = _pattern_uv(dtype, u, v, tilling, tilling2, (offset_x, offset_y))
-                amount = _sample(pattern, pu, pv)[..., channel]
-                mask_type = int(mask[44 + channel] or 0)
-                donut = ring[..., mask_type - 1] if 1 <= mask_type <= 4 else 1.0
-                pattern_color = np.asarray(color[3 + channel * 3][:3], float)
-                blend_type = int(color[2 + channel * 3] or 0)
-                weight = (amount * donut)[..., None]
-                if blend_type == 0:
-                    target = hard_light(albedo, pattern_color)
-                elif blend_type == 1:
-                    target = albedo * pattern_color
-                else:
-                    target = np.broadcast_to(pattern_color, albedo.shape)
-                albedo = albedo + (target - albedo) * weight
-        out = np.dstack([linear_to_srgb(albedo), base[..., 3:4]])
-        return Image.fromarray((np.clip(out, 0, 1) * 255 + 0.5).astype(np.uint8), "RGBA")
+        return src, base[..., 3:4], mask, color  # TintAlbedoPower 0, TintAlbedoFactor 1
+
+    def _lens_prepare(self, shape, mask, box=None):
+        """What _lens_pass needs that does not move: (pattern, ring mask, u, v), only box's part; None: no pattern."""
+        pattern = self.image(mask[14])
+        if pattern is None:
+            return None
+        height, width = shape
+        ring = self.image(mask[15])
+        ring = _resize(ring, width, height) if ring is not None else np.ones((height, width, 4))
+        v, u = np.mgrid[0:height, 0:width]
+        u, v = (u + 0.5) / width, (v + 0.5) / height
+        if box is not None:
+            ring, u, v = ring[box], u[box], v[box]
+        return pattern, ring, u, v
+
+    def _lens_pass(self, albedo, mask, color, seconds: float, box=None, prepared=None):
+        """
+        The lens's pattern layers over albedo (linear) where they are at seconds; box: only that part; prepared:
+        _lens_prepare's, made once for many frames.
+        """
+        prepared = prepared if prepared is not None else self._lens_prepare(albedo.shape[:2], mask, box)
+        if box is not None:
+            albedo = albedo[box]
+        if prepared is None:
+            return albedo
+        pattern, ring, u, v = prepared
+        for channel in range(4):
+            if not mask[5 + channel]:
+                continue
+            dtype, tilling, tilling2, speed, offset_x, offset_y = mask[20 + channel * 6 : 26 + channel * 6]
+            pu, pv = _pattern_uv(dtype, u, v, tilling, tilling2, (offset_x, offset_y), speed, seconds)
+            amount = _sample(pattern, pu, pv, channel)
+            mask_type = int(mask[44 + channel] or 0)
+            donut = ring[..., mask_type - 1] if 1 <= mask_type <= 4 else 1.0
+            pattern_color = np.asarray(color[3 + channel * 3][:3], albedo.dtype)
+            blend_type = int(color[2 + channel * 3] or 0)
+            weight = (amount * donut)[..., None]
+            if blend_type == 0:  # hard light, as one multiply-add per colour (the colour is the same everywhere)
+                low = pattern_color < 0.5
+                scale = np.where(low, 2 * pattern_color, 2 * (1 - pattern_color)).astype(albedo.dtype)
+                target = albedo * scale + np.where(low, 0, 2 * pattern_color - 1).astype(albedo.dtype)
+            elif blend_type == 1:
+                target = albedo * pattern_color
+            else:
+                target = np.broadcast_to(pattern_color, albedo.shape)
+            albedo = albedo + (target - albedo) * weight
+        return albedo
 
     def face_files(self, folder: str) -> list[str]:
         prefix = folder.lower().rstrip("\\") + "\\"
@@ -354,6 +482,35 @@ class MakeupLibrary:
                 tint = None
             result.append((number, _skin_label(label, number), base, tint))
         return result
+
+    def skin_shading(self, folder: str) -> dict | None:
+        """
+        The face's own shading (core.npk.cartoon_shading), or None. The material next to the mesh can be a stand-in
+        without the face's shadow; <face>_all has it (female_body_05 does not: None).
+        """
+        if folder not in self._skin_shading:
+            self._skin_shading[folder] = None
+            stem = folder.rstrip("\\").rsplit("\\", 1)[-1]
+            for name in (f"{stem}_all", f"{stem}_01", stem):
+                found = self.index.read(f"{folder}\\{name}.mtg")
+                try:
+                    material = next(ET.fromstring(found[0]).iter("Material"), None) if found is not None else None
+                except ET.ParseError:
+                    continue
+                shading = read_shading(material) if material is not None else None
+                if shading is not None and "SHADOWMASK_ENABLE" in shading["switches"]:
+                    self._skin_shading[folder] = shading
+                    break
+        return self._skin_shading[folder]
+
+    def skin_settings(self, folder: str, sex: str, look: Look) -> dict:
+        """What a skin tone sets on the skin's shading: the colour of its shadow and how strong its edge light is."""
+        skin = look.skin or 1
+        if skin >= 9:
+            values = (self.mp("new_skin").get(str(skin - 8)) or [])[5:7]
+        else:
+            values = (self.mp("old_skin").get(f"{SEXES[sex]}{face_number(folder) or 1:04d}{skin:04d}") or [])[1:3]
+        return dict(zip(("FaceShadowColor", "EdgelightIntensity"), values)) if len(values) == 2 else {}
 
     def tint_mask(self, folder: str, sex: str):
         """The face's lip/eyebrow tint mask (AlbedoTintMaskTex, default eye type 1), from eye_mask_data.json."""
@@ -448,6 +605,12 @@ class MakeupLibrary:
         solution = row.get("special_solution") or {}
         return int(solution.get(number, solution.get(str(number), 1)) or 1)
 
+    def _decal(self, row: dict, s: int, number: int):
+        """A (new) decal's values on the face, and its usual ones."""
+        data, start = self.mp(row.get("mp_type")), f"{int(row.get('mp_decal_id') or 0)}{s:03d}"
+        usual = data.get(f"{start}01")
+        return data.get(f"{start}{self.scheme(row, number):02d}") or usual, usual
+
     def stamps(self, look: Look, folder: str, sex: str) -> list[dict]:
         """The blush/decal stamp (FaceMaskTex2) then the eyeshadow (FaceMaskTex), as the shader draws them."""
         s, number = SEXES[sex], face_number(folder) or 1
@@ -462,6 +625,7 @@ class MakeupLibrary:
                     _label, _on, tex, left, right, sx, sy, w, hw, bright = values[:10]
                     stamps.append(
                         dict(
+                            kind="blush",
                             tex=tex,
                             left=left,
                             right=right,
@@ -475,13 +639,15 @@ class MakeupLibrary:
                         )
                     )
             else:
-                data = self.mp(kind)
-                values = data.get(f"{decal}{s:03d}{self.scheme(row, number):02d}") or data.get(f"{decal}{s:03d}01")
+                values, usual = self._decal(row, s, number)
                 if values:
                     _label, tex, left, right, sx, sy, w, hw, _on, blend, clip = values[:11]
+                    if usual and self.image(tex) is None:
+                        tex = usual[1]  # some faces name a picture the game lacks: the usual one fits their place
                     bright = self.mp("bright_face2_tex").get(str(skin), [None, 1.0])[1]
                     stamps.append(
                         dict(
+                            kind="blush",
                             tex=tex,
                             left=left,
                             right=right,
@@ -494,6 +660,9 @@ class MakeupLibrary:
                             clip=bool(clip),
                         )
                     )
+            if look.flipped:
+                for stamp in stamps:
+                    stamp["left"], stamp["right"] = stamp["right"], stamp["left"]
         if look.eyeshadow is not None:
             # Keyed by position in the game's face list, which skips numbers (no male 30), so match the label
             label = f"{'男' if s == 1 else '女'}->{number:02d}"
@@ -504,6 +673,7 @@ class MakeupLibrary:
                 bright = self.mp("bright_face_tex").get(str(skin), [None, look.eyeshadow.row.get("bright", 1.0)])[1]
                 stamps.append(
                     dict(
+                        kind="eyeshadow",
                         tex=f"model\\texture\\tiehua\\{res}.png",
                         left=left,
                         right=right,
@@ -521,6 +691,17 @@ class MakeupLibrary:
     def needs_split(self, look: Look, folder: str, sex: str) -> bool:
         return any(stamp["left"] or stamp["right"] for stamp in self.stamps(look, folder, sex))
 
+    def can_flip(self, option: Option | None, folder: str, sex: str) -> bool:
+        """Whether a blush / face decal is on one side of the face only, so that it can go on the other one."""
+        if option is None:
+            return False
+        row = option.row
+        if row.get("mp_type") == "old_face_decal_to_blush":
+            values = (self.mp("old_face_decal_to_blush").get(str(int(row.get("mp_decal_id") or 0))) or ())[3:5]
+        else:
+            values = (self._decal(row, SEXES[sex], face_number(folder) or 1)[0] or ())[2:4]
+        return any(values) and not all(values)  # left, right
+
     def bake(
         self,
         folder: str,
@@ -534,8 +715,55 @@ class MakeupLibrary:
         Returns the face texture to user with the makeup baked in. side can be None for both cheeks, or "left" / "right"
         to apply cheek stamps to one side only ("left" is the face's +X half).
         """
-        from PIL import Image
+        alpha, steps = self._bake_steps(folder, sex, look, base_texture, side, report)
+        return _baked_image(steps[-1][1], alpha)
 
+    def makeup_layers(
+        self, folder: str, sex: str, look: Look, base_texture: str | None = None, report: list | None = None
+    ) -> dict:
+        """
+        The makeup on its own, {name: image}, each as big as the face texture and in the same place: "face" (the
+        texture without makeup), then what the look wears of lips, eyebrow, blush and eyeshadow (in the order they go
+        on), and "all" of them in one. Over "face" in normal mode, "all" gives the baked texture. So do the others,
+        but for small differences where they overlap: each is made on bare skin, so that it can be changed or left
+        out on its own. One-sided items come as <name>_left / <name>_right (left = the face's +X half), and so does
+        "all" then; a bare side has no image.
+        """
+        sides = ("left", "right") if self.needs_split(look, folder, sex) else (None,)
+        found = {side: {} for side in sides}
+        for side in sides:
+            notes = report if side == sides[0] else None  # the same for both
+            alpha, steps = self._bake_steps(folder, sex, look, base_texture, side, notes)
+            layers = found[side]
+            layers["face"] = _baked_image(steps[0][1], alpha)
+            for name in LAYERS:
+                if getattr(look, name) is not None:
+                    only = Look(skin=look.skin, flipped=look.flipped, **{name: getattr(look, name)})
+                    _alpha, alone = self._bake_steps(folder, sex, only, base_texture, side, None)
+                    if len(alone) > 1:  # (name, colours, weight): the bare skin, then the item
+                        layers[name] = _lifted(alone[0][1], alone[1][1], alone[1][2])
+            bare, covered = 1.0, None
+            for _name, _colours, weight in steps:
+                if weight is not None:
+                    bare = bare * (1 - weight)
+                    covered = 1 - bare
+            layers["all"] = _lifted(steps[0][1], steps[-1][1], covered)
+        output = {}
+        for name in ("face", *LAYERS, "all"):
+            images = {side: layers[name] for side, layers in found.items() if layers.get(name) is not None}
+            data = {image.tobytes() for image in images.values()}
+            if len(images) == len(sides) and len(data) == 1:
+                output[name] = next(iter(images.values()))
+            else:
+                output.update({f"{name}_{side}": image for side, image in images.items()})
+        return output
+
+    def _bake_steps(self, folder, sex, look, base_texture, side, report):
+        """
+        bake's work, one step at a time: (the texture's alpha, [(name, colours so far, weight)...]), starting with
+        ("face", the skin alone, None). weight: how much each pixel is painted over with a colour of its own, or
+        None for a step that tints what is there. Every worn item is a step, in the order they go on.
+        """
         report = report if report is not None else []
         s, number = SEXES[sex], face_number(folder) or 1
         skins = {n: (base, tint) for n, _label, base, tint in self.skins(folder)}
@@ -559,6 +787,7 @@ class MakeupLibrary:
                 adjusted = np.clip(adjusted - 0.5 + 0.5, 0, 1)  # BaseFaceMapContrast 1
                 rgb = np.where(tint[..., 3:4] > 0.0001, adjusted, rgb)
         albedo = srgb_to_linear(rgb)
+        steps = [("face", albedo, None)]
 
         # Lips / eyebrows through the tint mask (LUT_TINT)
         if look.lips is not None or look.eyebrow is not None:
@@ -580,6 +809,7 @@ class MakeupLibrary:
                         tint_b, type_b, power, factor = np.asarray(values[2][:3]), values[3], values[4], values[5]
                         src = src + (blend_color(src, tint_b, type_b) - src) * mask[..., 2:3]
                         src = self._lip_texture(src, values, width, height)
+                        steps.append(("lips", src * np.power(np.maximum(albedo, 1e-6), power) * factor, None))
                 if look.eyebrow is not None:
                     values = self.mp("eyebrow_color").get(str(look.eyebrow.row.get("eyebrow_color")))
                     if values:
@@ -590,6 +820,7 @@ class MakeupLibrary:
                             base_brow = np.clip(np.clip(np.power(luma + 0.5, contrast) - 0.5, 0, 1) * intensity, 0, 1)
                             base_brow = np.repeat(base_brow, 3, -1)
                         src = src + (blend_color(base_brow, np.asarray(tint_a[:3]), type_a) - src) * mask[..., 3:4]
+                        steps.append(("eyebrow", src * np.power(np.maximum(albedo, 1e-6), power) * factor, None))
                 albedo = src * np.power(np.maximum(albedo, 1e-6), power) * factor
 
         # Stamps (FaceMaskTex2 then FaceMaskTex)
@@ -624,9 +855,8 @@ class MakeupLibrary:
             elif stamp["clip"]:
                 color = albedo + (color - albedo) * k
             albedo = albedo + (color - albedo) * (sample[..., 3:4] * k)
-
-        out = np.dstack([linear_to_srgb(albedo), base[..., 3:4]])
-        return Image.fromarray((np.clip(out, 0, 1) * 255 + 0.5).astype(np.uint8), "RGBA")
+            steps.append((stamp["kind"], albedo, sample[..., 3] * k[..., 0] if stamp["blend"] else None))
+        return base[..., 3:4], steps
 
     def _lip_texture(self, src, values, width, height):
         """LIPS_BLEND_TEX: a lip texture over the mouth (most lip colours use an empty one)."""
@@ -647,6 +877,38 @@ class MakeupLibrary:
         sample = tex[np.clip((mv * th).astype(int), 0, th - 1), np.clip((mu * tw).astype(int), 0, tw - 1)]
         color = srgb_to_linear(sample[..., :3])
         return src + (color - src) * sample[..., 3:4] * inside
+
+
+LAYERS = ("lips", "eyebrow", "blush", "eyeshadow")  # makeup_layers' names, in the order they go on
+
+
+def _baked_image(albedo, alpha):
+    from PIL import Image
+
+    out = np.dstack([linear_to_srgb(albedo), alpha])
+    return Image.fromarray((np.clip(out, 0, 1) * 255 + 0.5).astype(np.uint8), "RGBA")
+
+
+def _lifted(under, albedo, weight):
+    """
+    The transparent image that, over `under` in normal mode, gives albedo (both unrounded: at a low opacity,
+    rounding would show as specks); None when nothing changes. weight is how opaque it should be; without one (a
+    tint) it is as see-through as can be, so the least skin comes with it.
+    """
+    from PIL import Image
+
+    below = linear_to_srgb(under)
+    above = linear_to_srgb(albedo)
+    change = above - below
+    needed = np.where(change > 0, change / np.maximum(1 - below, 1e-6), -change / np.maximum(below, 1e-6))
+    needed = np.where(np.abs(change).max(-1) > 0.5 / 255, np.clip(needed, 0, 1).max(-1), 0)  # too little to see
+    amount = needed if weight is None else np.maximum(needed, np.where(weight > 0.5 / 255, weight, 0))
+    amount = np.ceil(np.clip(amount, 0, 1) * 255 - 1e-6) / 255
+    if not amount.any():
+        return None
+    colour = np.clip(below + change / np.maximum(amount, 1 / 255)[..., None], 0, 1) * (amount > 0)[..., None]
+    out = np.dstack([colour, amount])
+    return Image.fromarray((out * 255 + 0.5).astype(np.uint8), "RGBA")
 
 
 def _decal_label(res_name: str) -> str:
@@ -685,36 +947,62 @@ def _gradient(tint, u, v, gradient_type, gradient_range, soft, gradient_color, d
     return tint + (gradient_color - tint) * t
 
 
-def _pattern_uv(kind, u, v, tilling, tilling2, offset):
-    """DynamicPatternFunction at FrameTime 0."""
+def _pattern_uv(kind, u, v, tilling, tilling2, offset, speed=0.0, seconds=0.0):
+    """DynamicPatternFunction at FrameTime seconds (as cartoon_render's lens_uv)."""
     kind = int(np.floor(kind or 0))
-    tilling, tilling2 = float(tilling or 0), float(tilling2 or 0)
-    pivot_u, pivot_v = 0.5 + (offset[0] or 0), 0.5 + (offset[1] or 0)
-    if kind == 0:  # rotating: no rotation yet at time 0
-        return np.clip(u * tilling - pivot_u * tilling + 0.5, 0, 1), np.clip(
-            v * tilling - pivot_v * tilling + 0.5, 0, 1
-        )
-    if kind == 1:  # polar spread
-        x, y = (u + (offset[0] or 0)) * 2 - 1, (v + (offset[1] or 0)) * 2 - 1
-        r = np.mod(np.clip(np.hypot(x, y), 0, 1) * tilling, 1.0)
+    tilling, tilling2, speed = float(tilling or 0), float(tilling2 or 0), float(speed or 0)
+    offset_u, offset_v = float(offset[0] or 0), float(offset[1] or 0)
+    pivot_u, pivot_v = 0.5 + offset_u, 0.5 + offset_v
+    t = seconds % 100.0
+    if kind == 0:  # spins about the pivot
+        sine, cosine = np.sin(speed * t), np.cos(speed * t)
+        du, dv = u - pivot_u, v - pivot_v
+        du, dv = du * cosine + dv * sine, dv * cosine - du * sine
+        return np.clip(du * tilling + 0.5, 0, 1), np.clip(dv * tilling + 0.5, 0, 1)
+    if kind == 1:  # rings spreading out
+        x, y = (u + offset_u) * 2 - 1, (v + offset_v) * 2 - 1
+        r = np.mod(np.clip(np.hypot(x, y), 0, 1) * tilling + speed * t, 1.0)
         theta = np.mod((np.arctan2(y, x) / (2 * np.pi) + 0.5) * tilling2, 1.0)
         return theta, r
-    if kind == 2:  # flowing
-        return np.mod(u * tilling, 1.0), np.mod(v * tilling, 1.0)
-    scale = (tilling + tilling2) * 0.5  # pulsing size: halfway at time 0
-    if abs(scale) < 1e-6:
-        return np.full_like(u, 0.5), np.full_like(v, 0.5)
-    return (
-        np.clip(u * scale - (pivot_u - 0.5 / scale) * scale, 0, 1),
-        np.clip(v * scale - (pivot_v - 0.5 / scale) * scale, 0, 1),
-    )
+    if kind == 2:  # scrolls along the offset
+        return np.mod((u + t * speed * offset_u) * tilling, 1.0), np.mod((v + t * speed * offset_v) * tilling, 1.0)
+    scale = tilling + (tilling2 - tilling) * (np.sin(speed * 10 * t) * 0.5 + 0.5)  # grows and shrinks
+    return np.clip((u - pivot_u) * scale + 0.5, 0, 1), np.clip((v - pivot_v) * scale + 0.5, 0, 1)
 
 
-def _sample(image, u, v):
+def lens_loop(layers, shortest: float = 8.0, longest: float = 40.0) -> float:
+    """
+    How long a looping animation of a moving lens should be (seconds): where its layers come back closest to
+    where they started. Layers moving at unrelated speeds never quite meet: some jump at the loop.
+    """
+    import math
+
+    periods = []
+    for (kind, tiling, _tiling2, speed), (offset_x, offset_y, _ring, _blend), colour in layers:
+        if colour is None or not speed:
+            continue
+        kind = int(kind)
+        if kind == 0:
+            periods.append(2 * math.pi / abs(speed))
+        elif kind == 1:
+            periods.append(1 / abs(speed))
+        elif kind == 2:
+            periods += [1 / abs(speed * o * tiling) for o in (offset_x, offset_y) if o and tiling]
+        else:
+            periods.append(2 * math.pi / abs(10 * speed))
+    if not periods:
+        return shortest
+    candidates = np.arange(shortest, longest + 1e-6, 0.04)
+    misses = sum(np.minimum(candidates / p % 1, 1 - candidates / p % 1) for p in periods)
+    return float(candidates[int(np.argmin(misses))])
+
+
+def _sample(image, u, v, channel=None):
+    """The nearest pixel of image at u, v (wrapping); channel: only that one."""
     h, w = image.shape[:2]
-    return image[
-        np.clip((np.mod(v, 1.0) * h).astype(int), 0, h - 1), np.clip((np.mod(u, 1.0) * w).astype(int), 0, w - 1)
-    ]
+    rows = np.clip((np.mod(v, 1.0) * h).astype(np.intp), 0, h - 1)
+    columns = np.clip((np.mod(u, 1.0) * w).astype(np.intp), 0, w - 1)
+    return image[rows, columns] if channel is None else image[rows, columns, channel]
 
 
 def _resize(image, width, height):

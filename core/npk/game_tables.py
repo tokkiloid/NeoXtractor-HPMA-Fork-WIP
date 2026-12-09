@@ -15,6 +15,7 @@ import threading
 import xml.etree.ElementTree as ET
 import zlib
 from pathlib import Path
+from core import language
 from core.logger import get_logger
 
 CACHE_VERSION = 4  # 4: text tables of the Chinese release (item_text_en)
@@ -189,6 +190,7 @@ class RootTables:
         for pack in (Path(game) / PATCH_FOLDER / ROOT_PACK, Path(game) / ROOT_PACK):
             if pack.is_file():
                 npk = NPKFile(str(pack), options)
+                npk.read_lock = threading.Lock()  # entries are shared: one thread at a time (see PackIndex.read)
                 self.packs.append((pack, npk, {index.file_signature: i for i, index in enumerate(npk.indices)}))
 
     def stamp(self) -> list:
@@ -199,9 +201,10 @@ class RootTables:
             for name in (path, path.replace("\\", "/")):
                 index = signatures.get(self._hash(name))
                 if index is not None:
-                    with open(pack, "rb") as stream:
+                    with npk.read_lock, open(pack, "rb") as stream:
                         npk.load_entry(index, stream)
-                    return bytes(npk.entries.pop(index).data)
+                        entry = npk.entries.pop(index)
+                    return bytes(entry.data)
         return None
 
     def keyed_rows(self, table: str) -> dict:
@@ -377,6 +380,25 @@ TAG_TEXT_TABLES = (
 _TAG_NAMES: dict = {}
 
 
+def local_name(tables, item, stem: str = "") -> str | None:
+    """
+    An item's name in the app's language, as the lists show names ("name  ·  file", or the name alone), or None to
+    show its English one. item: its row, or its name's key.
+    """
+    if language.current() == "en":
+        return None
+    key = item.get("name") if isinstance(item, dict) else item
+    try:
+        row = tables.keyed_rows("item_text_os_cn").get(key)
+    except Exception:
+        get_logger().debug("Could not read the Chinese names", exc_info=True)
+        return None
+    name = str(row.get("text_cn") or "").strip() if isinstance(row, dict) else ""
+    if not name or name.lower() in ("null!", "null", "n/a"):
+        return None
+    return f"{name}  ·  {stem}" if stem else name
+
+
 def item_tags(tables, item_id) -> tuple:
     """The item's tags as the game lists them under its name (type first, then traits); () for none."""
     if item_id is None:
@@ -389,8 +411,8 @@ def item_tags(tables, item_id) -> tuple:
 
 
 def tag_names(tables) -> dict:
-    """{tag key: English name} for every tag the items use (read once per tables object)."""
-    key = id(tables)
+    """{tag key: name} for every tag the items use, in the app's language (read once per tables object)."""
+    key = (id(tables), language.current())
     if key not in _TAG_NAMES:
         wanted = set()
         try:
@@ -400,7 +422,9 @@ def tag_names(tables) -> dict:
         except Exception:
             get_logger().debug("Could not read the item tags", exc_info=True)
         names = {}
-        for table in TAG_TEXT_TABLES:
+        english = [(table, "text_en") for table in TAG_TEXT_TABLES]
+        chinese = [(table.replace("_os_en", "_os_cn"), "text_cn") for table in TAG_TEXT_TABLES]
+        for table, field in (english if language.current() == "en" else chinese + english):
             try:
                 rows = tables.keyed_rows(table)
             except Exception:
@@ -408,7 +432,7 @@ def tag_names(tables) -> dict:
                 continue
             for tag in wanted - set(names):
                 row = rows.get(tag)
-                text = row.get("text_en") if isinstance(row, dict) else None
+                text = row.get(field) if isinstance(row, dict) else None
                 if text:
                     names[tag] = text
         _TAG_NAMES.clear()

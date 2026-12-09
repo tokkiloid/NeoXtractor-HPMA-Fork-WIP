@@ -367,6 +367,78 @@ class SequenceClip:
         return clip.world_matrices(at, root)
 
 
+class HeldClip:
+    """
+    A clip standing still at its last frame that shows every bone (Knight of the Bus's sign as its victory animation
+    leaves it, before shrinking it to nothing from frame 256 of 290). With turn, it also turns as that one-bone clip's
+    bone turns while shown (the arrows of the leisure idle's effect), its root moved onto that bone's upright axis;
+    period: the character clip's length, the turn starting over with it.
+    """
+
+    def __init__(self, clip, turn=None, period: float | None = None):
+        self.clip, self.name, self.loop, self.skeleton = clip, clip.name, True, clip.skeleton
+        self.bone_names, self.parents, self.duration = clip.bone_names, clip.parents, clip.duration
+        self.frame_count, self.frame_rate = clip.frame_count, clip.frame_rate
+        self.at = self._last_shown(clip)
+        self.turn, self.period = turn, period
+        if turn is not None:
+            first = self._first_shown(turn)
+            self.span = (first, self._last_shown(turn))
+            start = turn.world_matrices(first)[0]
+            self.start = self._rotation(start)
+            self.axis = start[:3, 3]
+            self.pole = clip.world_matrices(self.at)[0][:3, 3].copy()
+
+    @staticmethod
+    def _shown(clip):
+        scales = getattr(clip, "scales", None)
+        return np.flatnonzero(np.abs(scales).min(axis=(1, 2)) > 1e-3) if scales is not None and scales.size else []
+
+    def _first_shown(self, clip) -> float:
+        shown = self._shown(clip)
+        return (int(shown[0]) if len(shown) else 0) / clip.frame_rate
+
+    def _last_shown(self, clip) -> float:
+        shown = self._shown(clip)
+        last = int(shown[-1]) if len(shown) else clip.frame_count - 1
+        return min(last / clip.frame_rate, max(clip.duration - 1e-6, 0.0))
+
+    @staticmethod
+    def _rotation(matrix) -> np.ndarray:
+        linear = np.asarray(matrix, float)[:3, :3]
+        return linear / np.maximum(np.linalg.norm(linear, axis=0, keepdims=True), 1e-9)
+
+    def _move(self, time: float):
+        """The turn at a time: about the turning bone's upright axis, the held root put on it (None: none)."""
+        if self.turn is None:
+            return None
+        at = time % self.period if self.period else time
+        at = min(max(at, self.span[0]), self.span[1])
+        rotation = self._rotation(self.turn.world_matrices(at)[0]) @ self.start.T
+        move = np.eye(4)
+        move[:3, :3] = rotation
+        place = np.array([self.axis[0], self.pole[1], self.axis[2]])
+        move[:3, 3] = place - rotation @ self.pole
+        return move
+
+    def local_matrices(self, time: float) -> np.ndarray:
+        local = self.clip.local_matrices(self.at)
+        move = self._move(time)
+        if move is not None:
+            local = local.copy()
+            for index, parent in enumerate(self.parents[: len(local)]):
+                if parent < 0:
+                    local[index] = move @ local[index]
+        return local
+
+    def world_matrices(self, time: float, root=None) -> np.ndarray:
+        world = self.clip.world_matrices(self.at)
+        move = self._move(time)
+        if move is not None:
+            world = move @ world
+        return world if root is None else np.asarray(root, float) @ world
+
+
 class Clip:
     """A decoded animation bound to its skeleton, sampled as a loop."""
 

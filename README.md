@@ -1,9 +1,9 @@
 # NeoXtractor – Harry Potter: Magic Awakened build (source)
 
 This branch is the full source of the HPMA build of NeoXtractor: real file names for most of the game's packs, the
-Characters, Animations and Stages pages, the Scene Viewer, the Main Character Creator, MMD (PMX/VMD) export and the
-game's sound names. It is made mostly for Harry Potter: Magic Awakened, though you can try it on other games built
-on the NeoX engine. Just keep in mind that this fork was made with HPMA in mind only. I'd really appreciate help from
+Characters, Animations and Stages pages, the Scene Viewer, the Main Character Creator, MMD (PMX/VMD) and FBX export,
+and the game's sound names. It is made mostly for Harry Potter: Magic Awakened, though you can try it on other games
+built on the NeoX engine. Just keep in mind that this fork was made with HPMA in mind only. I'd really appreciate help from
 other fans, so we can make the creator as cool as possible.
 
 > **Please don't use this project, or anything extracted with it, for commercial purposes or suggestive
@@ -41,6 +41,10 @@ The category list under the search box picks what the left side shows: the usual
 **Characters**, **Stages** and **Animations**. The search box at the top searches whichever of them is shown; the
 Binary / Text / Slot boxes only apply to the file list and Characters, so Stages and Animations hide them.
 
+The file list shows the game's own folders. A folder that holds different kinds of files sorts them into **Mesh**,
+**Textures** and **Metadata** groups. Right-click a file or a whole folder for **Extract**, **Open in…** and
+(for one file) **Rename**. Untick **Folders** for NeoXtractor's plain list.
+
 ### Characters
 
 Choose **Characters** in the category list. The first scan of a pack takes a while (the progress bar has a
@@ -54,37 +58,63 @@ Characters.
 - Right-click a selection to:
   - **Save selected / folder (including linked textures)…**: the raw files;
   - **Export all as one GLB… / PMX…**: everything selected in one model;
-  - **Export each mesh separately**, **each folder as one file**, **faces** (face, eyes and eyebrows, optionally
-    with every face shape), **hats only**, or **item icons (PNG)**;
+  - **Export each mesh separately** (GLB, PMX, FBX or OBJ), **each folder as one file**, **faces** (face, eyes and
+    eyebrows, optionally with every face shape), **hats only**, or **item icons (PNG)**;
   - **Add to Scene Viewer**, or open the **Main Character Creator** on a face folder.
 - **Export options** in the same menu holds the PMX switches (see *PMX and MMD*).
 
 ### Main Character Creator
 
-**Tools → Main Character Creator** (open any HPMA pack first, preferably `character.npk`, so the game folder is
-known). It works like the game's wardrobe:
+**Tools → Main Character Creator**. It works like the game's wardrobe.
 
-- **Female / Male** at the top; it opens on a random look.
+**Before you open it:** pick the **Harry Potter: Magic Awakened** config and open **one** pack from the game's
+folder, any pack. That only tells the Creator where the game is. You don't need to open `character.npk`, or every
+pack, first: the Creator reads the game's packs by itself, straight from the game folder (both the game's `res`
+folders and the launcher's update folder, `Documents\res`), and loads each piece only when you pick it. Packs open
+in the main window just use memory, and NeoXtractor stops loading new things once it uses too much, so the fewer
+you have open, the better. A small pack opens quickest.
+
+The first time it opens, the Creator reads the game's item tables and lists, which takes a little while. After that,
+closing and opening it again is quick.
+
+- It opens on a random look. The game's **boy / girl switch** at the bottom left changes the character.
+- The mouse pointer is the game's wand (a quill in text boxes), and every click glows, as in the game.
 - Pick a face, face shape, skin tone, makeup, eyes, hairstyle and hair dye, outfits and accessories from the
-  list on the left. **Filter** narrows it by rarity or trait; the search box finds items by name.
-- The **Layers** box hides single meshes from the preview and from exports. The two body buttons (top left)
-  switch between the teenage size and the grown-up size, like in the game.
+  list on the left. **Filter** narrows it by rarity or trait, and the button beside it sorts by rarity. Expand the
+  list or open the Filter for the search box, which finds items by name.
+- The **Layers** box hides single meshes from the preview and from exports. Right-click a group's name (such as
+  **Hair**) to export only that group as FBX, PMX or OBJ. The **Owl** and **Pet** groups instead offer the model on
+  its own as PMX, its motion as VMD (made for that PMX), or both in one FBX. On the outfit list, the button beside
+  the outfit's name switches between the teenage size and the grown-up size, like in the game.
+- Earrings and brooches that the game can wear on the other side get a **flip** button at the bottom right. So do
+  face details that are on one side of the face.
+- **Favourite** opens the game's book of saved looks: save, name, wear, replace or delete them. Female and male
+  looks are kept apart. They are saved in NeoXtractor's settings, not on the game's server.
+- The arrow beside **3D / Texture** has a random look, **HPMA shading** (lights characters as the game does; exports
+  don't change) and **Stage** (the game's robe shop behind the character).
 - **Wand** holds one of the game's wand skins in the right hand. **Pose** plays an idle pose in the 3D view
   (the wand follows the right hand). If you pick no pose, legendary and mythic outfits play their own idle, and
   lower tiers play the **Standard** pose, as in the game. A pose brings the props it needs, each playing its own
   animation, and props that belong to other poses are put away. A few poses put the wand away too, as they do in
-  the game. The particle effects some poses have are not shown yet.
+  the game. Poses show their particle effects, and so do props that always show one in the game's mirror (a few
+  owls, birds and the like); the effects an outfit only shows in the game world are left out.
 - **Owl**: picking an owl plays it landing on the hand, then the character holds it. Changing anything else ends
   it and the usual idle plays again; the owl comes back when you pick an owl again or choose the owl pose
   (持鸮而立), which shows the chosen owl on the hand.
 - **Pet** rides on the character's shoulder or sits at their feet, playing its own idle whatever the pose; it stays
-  until you pick **None**.
-- **Export ▼** saves the character as GLB, PMX or OBJ, without animation, with the props the pose shows
-  (**PMX options** are in the same menu).
-  **Pose as VMD… / GLB…** in the same menu save the pose that plays (the picked one, or the outfit's own idle) on
-  its own: a VMD for the exported PMX with TDA armature structure, or a GLB on the game's default character.
-- **Save texture ▼** saves the baked face, eye, eyebrow and hair textures, and **Add to Scene Viewer** sends the
-  character there.
+  until you pick **None**. Pets that come in other colours in the game (the Transforming Rabbit, the Mooncalf) get
+  round swatches beside the list; saved looks and exports keep the colour.
+- **Export** saves the character as PMX, FBX or OBJ, with the props the pose shows (for GLB, use **Add to Scene
+  Viewer**). The FBX also has the pose's animation; the others have none (**PMX options** are in the same menu).
+  **Pose as VMD / FBX** in the same menu save the pose that plays (the picked one, or the outfit's own idle) on its
+  own: a VMD for the exported PMX with TDA armature structure, or an FBX on the game's default character.
+  **Pose effects (source JSON)** saves the pose's effect cues, sockets, effect trees and motion paths.
+  Outfits with a moving pattern over them (the game's "flow light") also get that pattern and its noise picture saved
+  as PNGs beside the other textures: a 3D program can't play it on its own, but you can rebuild it from them.
+- **Save texture** saves the baked face, eye, eyebrow and hair textures, or the makeup on its own as see-through
+  PNGs. **Add to Scene Viewer** sends the character there.
+- **Settings → Main Character Creator Language / 主角形象设计语言** shows the Creator in English or Simplified
+  Chinese (close and reopen it to change). The rest of NeoXtractor is in English.
 
 ### Scene Viewer
 
@@ -94,7 +124,7 @@ Characters tree (or select them and press **Ctrl+Shift+A**), from the creator, o
 - Right-click objects for **Assign Texture…**, **Auto-match Textures** (finds a model's own textures in the
   folder it belongs to), **Clear Texture** and **Remove**.
 - **Show bones** and **Play animations** (works with Stages) change the view.
-- **Export ▼** saves the whole scene as **GLB…** or **PMX…**, or **Animations (PMX + VMD)…**.
+- **Export ▼** saves the whole scene as **GLB…**, **PMX…** or **FBX…**, or **Animations (PMX + VMD)…**.
 
 The Scene Viewer works as a "lite" character builder, but it is mostly meant for bringing stages into 3D programs.
 
@@ -118,8 +148,8 @@ Open a pack that holds animations (for example `res\model\character.npk`) and ch
 category list: it lists that pack's clips by the game folder they live in. The selected clip
 plays on its model in the viewer area, with its length, frames and bones shown over it (the box at the top right
 picks another model from the same folder). Right-click a clip for **Export GLB…** (model with the clip),
-**Export VMD…** (a motion for the PMX models), or **Export character animations (VMD / GLB)…** to
-pick the male or female player character and export many clips at once, as VMD or GLB.
+**Export VMD…** (a motion for the PMX models), or **Export character animations (VMD / GLB / FBX)…**
+to pick the male or female player character and export many clips at once, as VMD, GLB or FBX.
 
 ### Audio
 

@@ -20,7 +20,8 @@ MIRROR = np.diag([-1.0, 1.0, 1.0])  # NeoX (left-handed) -> glTF (right-handed)
 ROOT_NAME = "root"
 
 
-def _ranges(mesh) -> list[int]:
+def face_ranges(mesh) -> list[int]:
+    """Face count of each sub-mesh (mesh.mesh rows: vertex count, face count, ...); all faces when there are none."""
     faces = len(mesh.face)
     counts = [part[1] for part in mesh.mesh] if mesh.mesh else [faces]
     result, used = [], 0
@@ -130,7 +131,7 @@ def merge(items: list[dict], separate_skeletons: bool = False):
             vertex_weights.append(np.tile([1.0, 0.0, 0.0, 0.0], (count, 1)))
 
         item_parts = item.get("parts") or []
-        ranges = _ranges(mesh)
+        ranges = face_ranges(mesh)
         for number, face_count in enumerate(ranges):
             info = item_parts[number] if number < len(item_parts) else {}
             parts.append((count if number == 0 else 0, face_count, 0, 0))
