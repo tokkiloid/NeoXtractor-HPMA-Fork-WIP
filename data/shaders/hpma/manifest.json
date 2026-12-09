@@ -1,0 +1,16 @@
+{
+ "cartoon.frag": "26841783a2181c38",
+ "cartoon.vert": "81d90768271a0d6e",
+ "cartoon_solid.frag": "1d6da57db1cd0cfc",
+ "effect.frag": "7df65745b749f071",
+ "effect.vert": "8e4a968b2b7c923a",
+ "effect_mesh.frag": "4cf58845b12f7b10",
+ "fur.frag": "6f1a22fbd3e3ac95",
+ "fur.vert": "904c213f35529674",
+ "fx.frag": "78e647c3a23e7dda",
+ "ice.frag": "35b409fa1e546d3a",
+ "plain.frag": "9b32061eadbe42ea",
+ "plain.vert": "fbfae70a7d88c967",
+ "shadow.frag": "ffac6dede5838e48",
+ "shadow.vert": "754c944884553f63"
+}

@@ -20,6 +20,7 @@ from gui.utils.rendering import grid
 from gui.widgets import cartoon_render as cartoon
 from gui.widgets import effect_render
 from gui.widgets import flat_stage
+from gui.widgets import portable_shaders
 from gui.widgets.viewers.mesh_viewer.camera_controller import CameraController
 
 # NeoX is left-handed; the viewer is right-handed. Mirroring X matches the Mesh Viewer.
@@ -546,8 +547,9 @@ class SceneRenderWidget(QtWidgets.QRhiWidget, CameraController):
                 self.renderTarget().pixelSize().width(), self.renderTarget().pixelSize().height()
             )
             return
-        if rhi.backend() not in (QtGui.QRhi.Implementation.D3D11, QtGui.QRhi.Implementation.D3D12):
-            self.error = f"The Scene Viewer needs Direct3D (current backend: {rhi.backendName()})."
+        if not portable_shaders.is_direct3d(rhi) and not portable_shaders.all_baked():
+            # Off Direct3D (Metal on a Mac, Vulkan, OpenGL) the view takes the shaders baked by tools/bake_hpma_shaders.py
+            self.error = f"The 3D view's shaders are missing for {rhi.backendName()} (data/shaders/hpma)."
             return
 
         Usage = QtGui.QRhiBuffer.UsageFlag
@@ -590,10 +592,10 @@ class SceneRenderWidget(QtWidgets.QRhiWidget, CameraController):
         )
         mesh_stages = [
             QtGui.QRhiShaderStage(
-                QtGui.QRhiShaderStage.Type.Vertex, _hlsl_shader(QtGui.QShader.Stage.VertexStage, VERTEX_SHADER)
+                QtGui.QRhiShaderStage.Type.Vertex, self._shader(QtGui.QShader.Stage.VertexStage, VERTEX_SHADER)
             ),
             QtGui.QRhiShaderStage(
-                QtGui.QRhiShaderStage.Type.Fragment, _hlsl_shader(QtGui.QShader.Stage.FragmentStage, PIXEL_SHADER)
+                QtGui.QRhiShaderStage.Type.Fragment, self._shader(QtGui.QShader.Stage.FragmentStage, PIXEL_SHADER)
             ),
         ]
 
@@ -699,6 +701,10 @@ class SceneRenderWidget(QtWidgets.QRhiWidget, CameraController):
         srb.create()
         return srb
 
+    def _shader(self, stage, source: str) -> QtGui.QShader:
+        """An HLSL shader as this backend takes it (portable_shaders: Direct3D the HLSL, the others their baked one)."""
+        return portable_shaders.shader(self._rhi, stage, source)
+
     def _start_cartoon(self) -> bool:
         """The cartoon shading's pipelines, made the first time a part uses them; False: the plain look stays."""
         if self._cartoon is not None:
@@ -716,9 +722,9 @@ class SceneRenderWidget(QtWidgets.QRhiWidget, CameraController):
                 raise RuntimeError("Could not create the cartoon shading's buffers")
             made["template"] = self._cartoon_srb(made, self._template_ubuf, made["material"], self._white, {})
             Kind = QtGui.QRhiShaderStage.Type
-            vertex = QtGui.QRhiShaderStage(Kind.Vertex, _hlsl_shader(Stage.VertexStage, cartoon.VERTEX_SHADER))
+            vertex = QtGui.QRhiShaderStage(Kind.Vertex, self._shader(Stage.VertexStage, cartoon.VERTEX_SHADER))
             full, solid = (
-                [vertex, QtGui.QRhiShaderStage(Kind.Fragment, _hlsl_shader(Stage.FragmentStage, source))]
+                [vertex, QtGui.QRhiShaderStage(Kind.Fragment, self._shader(Stage.FragmentStage, source))]
                 for source in (cartoon.PIXEL_SHADER, cartoon.SOLID_PIXEL_SHADER)
             )
             # A part that fades: its solid pixels, then the rest (which hide what is behind them, as in the game)
@@ -729,14 +735,14 @@ class SceneRenderWidget(QtWidgets.QRhiWidget, CameraController):
                 ("faded", full, True, True),
             ):
                 made[name] = self._mesh_pipeline(blend, stages, made["template"], depth_write)
-            ice = QtGui.QRhiShaderStage(Kind.Fragment, _hlsl_shader(Stage.FragmentStage, cartoon.ICE_PIXEL_SHADER))
+            ice = QtGui.QRhiShaderStage(Kind.Fragment, self._shader(Stage.FragmentStage, cartoon.ICE_PIXEL_SHADER))
             made["ice"] = self._mesh_pipeline(True, [vertex, ice], made["template"], False)
             fur = [
-                QtGui.QRhiShaderStage(Kind.Vertex, _hlsl_shader(Stage.VertexStage, cartoon.FUR_VERTEX_SHADER)),
-                QtGui.QRhiShaderStage(Kind.Fragment, _hlsl_shader(Stage.FragmentStage, cartoon.FUR_PIXEL_SHADER)),
+                QtGui.QRhiShaderStage(Kind.Vertex, self._shader(Stage.VertexStage, cartoon.FUR_VERTEX_SHADER)),
+                QtGui.QRhiShaderStage(Kind.Fragment, self._shader(Stage.FragmentStage, cartoon.FUR_PIXEL_SHADER)),
             ]
             made["fur"] = self._mesh_pipeline(True, fur, made["template"], True)  # each shell hides what is behind
-            fx = [vertex, QtGui.QRhiShaderStage(Kind.Fragment, _hlsl_shader(Stage.FragmentStage, cartoon.FX_PIXEL_SHADER))]
+            fx = [vertex, QtGui.QRhiShaderStage(Kind.Fragment, self._shader(Stage.FragmentStage, cartoon.FX_PIXEL_SHADER))]
             made["fx"] = self._mesh_pipeline(True, fx, made["template"], False)
             made["fx_glow"] = self._mesh_pipeline(True, fx, made["template"], False, adds=True)
         except Exception:
@@ -982,10 +988,10 @@ class SceneRenderWidget(QtWidgets.QRhiWidget, CameraController):
             Kind, Stage = QtGui.QRhiShaderStage.Type, QtGui.QShader.Stage
             stages = [
                 QtGui.QRhiShaderStage(
-                    Kind.Vertex, _hlsl_shader(Stage.VertexStage, flat_stage.SHADOW_VERTEX_SHADER)
+                    Kind.Vertex, self._shader(Stage.VertexStage, flat_stage.SHADOW_VERTEX_SHADER)
                 ),
                 QtGui.QRhiShaderStage(
-                    Kind.Fragment, _hlsl_shader(Stage.FragmentStage, flat_stage.SHADOW_PIXEL_SHADER)
+                    Kind.Fragment, self._shader(Stage.FragmentStage, flat_stage.SHADOW_PIXEL_SHADER)
                 ),
             ]
             try:
@@ -1165,7 +1171,7 @@ class SceneRenderWidget(QtWidgets.QRhiWidget, CameraController):
                 self.effects.remove(effect)
         entries.sort(key=lambda entry: entry[1])  # see-through ones first, then the glowing ones
         try:
-            return self._effect_layer.prepare(self, updates, entries, _hlsl_shader, _blob)
+            return self._effect_layer.prepare(self, updates, entries, self._shader, _blob)
         except Exception:
             get_logger().exception("Could not draw effects")
             self.effects = []
