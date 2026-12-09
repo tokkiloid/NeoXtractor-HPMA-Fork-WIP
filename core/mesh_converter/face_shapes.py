@@ -37,6 +37,12 @@ def _pose_difference(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.linalg.norm(a[3, :3] - b[3, :3]) + 0.5 * np.abs(ra - rb).max())
 
 
+class ShapeBones(dict):
+    """Bone name -> new bind matrix, with the face's own binds of those bones (binds) for the other meshes."""
+
+    binds: dict
+
+
 def shape_by_name(shape: dict[int, np.ndarray], reference_mesh) -> dict[str, np.ndarray]:
     """
     Bone name -> new bind matrix. The indices are the face mesh's bone numbers when the shape was made;
@@ -60,7 +66,8 @@ def shape_by_name(shape: dict[int, np.ndarray], reference_mesh) -> dict[str, np.
         moved = [_pose_difference(shape[i], binds[j]) for i, j in mapping.items()]
         if not moved or float(np.median(moved)) >= MATCH_LIMIT:
             raise ValueError("the shape does not match this face's bones")
-    result = {}
+    result = ShapeBones()
+    result.binds = {}
     for i, j in mapping.items():
         if names[j].lower().startswith(SKIP_PREFIXES):
             continue
@@ -70,6 +77,7 @@ def shape_by_name(shape: dict[int, np.ndarray], reference_mesh) -> dict[str, np.
             # by inv(mb) @ rest. As the bone target apply_shape uses (skin = inv(rest) @ target): rest @ inv(mb) @
             # rest. Checked against the game's own preset portraits (image/face/faces/<face>_<shape>_192.png).
             result[names[j]] = binds[j] @ np.linalg.inv(target) @ binds[j]
+            result.binds[names[j]] = binds[j]
     return result
 
 
@@ -163,6 +171,11 @@ def apply_shape(mesh, bones: dict[str, np.ndarray]):
     skin = np.tile(np.eye(4), (count + 1, 1, 1))
     old_bind = [np.asarray(m, float) for m in mesh.bone_matrix]
     new_bind = list(old_bind)
+    # A moved bone's change is measured from the face's bind of it: another mesh may hold a wrong one for a bone it
+    # does not use (female_eyebrow_13's "upper" sits 10 units to the side), which its eyebrow bones would follow
+    faces = getattr(bones, "binds", {})
+    measured = [np.asarray(faces.get(name, old_bind[i]), float) if i < len(old_bind) else None
+                for i, name in enumerate(mesh.bone_name)]
     targets: dict[int, np.ndarray] = {}
 
     def target_of(index, depth=0):
@@ -176,7 +189,7 @@ def apply_shape(mesh, bones: dict[str, np.ndarray]):
             if 0 <= parent < count and parent != index and parent < len(old_bind):
                 parent_target = target_of(parent, depth + 1)
                 if parent_target is not None:
-                    found = old_bind[index] @ np.linalg.inv(old_bind[parent]) @ parent_target
+                    found = old_bind[index] @ np.linalg.inv(measured[parent]) @ parent_target
         targets[index] = found
         return found
 
@@ -185,7 +198,7 @@ def apply_shape(mesh, bones: dict[str, np.ndarray]):
         target = target_of(index)
         if target is None:
             continue
-        skin[index] = np.linalg.inv(old_bind[index]) @ target
+        skin[index] = np.linalg.inv(measured[index]) @ target
         new_bind[index] = target
         changed = True
     if not changed:

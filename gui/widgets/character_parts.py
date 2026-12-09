@@ -307,7 +307,10 @@ class CharacterParts:
         return shown + self._nested_props(shown)
 
     def _nested_props(self, items) -> list:
-        """The models the shown props keep on their own sockets (face_makeup_data.nested_items), made once each."""
+        """
+        The models the shown props keep on their own sockets (face_makeup_data.nested_items), made once each. Owls
+        and pets have none: theirs are the shop's (the letter and gift box an owl brings, a Niffler's chest and coin).
+        """
         from gui.widgets.face_makeup_data import nested_items
 
         cache = cache_of(self, "_nested_cache")
@@ -317,6 +320,8 @@ class CharacterParts:
             attach = item.get("attach")
             socketed = item.get("socket_bone") and item.get("socket_offset") is not None
             if (not attach and not socketed) or (attach or {}).get("parent") is not None or item["name"] in hidden:
+                continue
+            if item.get("owl") or item.get("pet"):
                 continue
             key = ((attach or {}).get("gim") or item.get("path"), id(item["mesh"]))
             if key not in cache:
