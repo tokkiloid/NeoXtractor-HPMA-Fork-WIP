@@ -194,17 +194,15 @@ SKIN_SPRITE_PREFIX = "pic_chuangjue_fuse_"
 # (sprite, its size, its scale, where its middle is in the template's 90 x 80 button)
 DYE_PARTS = {
     "original": (("pic_chuangjue_wu2", (80, 80), 0.88, (45, 39)),),
-    "dye": (
-        ("pic_chuangjue_fuse_1", (60, 60), 1.0, (43.2, 40)),  # tinted with the dye's colour
-        ("pic_fase_zhezhao", (100, 96), 0.65, (43, 40)),
-    ),  # no potion bottle: in the game it marks a dye brewed in its potion screen, which the Creator has not
+    "dye": (("pic_fase_zhezhao", (100, 96), 0.65, (43, 40)),),
     "add": (
         ("pic_tongyong_anniu03_001", (78, 78), 0.7, (45, 40)),
         ("pic_jd_tianjia", (58, 58), 0.8, (45, 40)),
     ),
 }
 DYE_PICKED = ("pic_chuangjue_xuanzhong", (105, 103), 0.58, (45, 40))
-DYE_TEMPLATE = (90, 80, 1.2)  # the button's size and scale in the game
+DYE_TEMPLATE = (90, 80)  # the button's size in the game
+DYE_SWATCH = (48, (43.2, 40))  # diameter and centre of the colour inside the decorative frame
 DYE_UNSET = (34, 31, 30)  # the colour disc while no colour is chosen: near black, as in the game
 DYE_SPRITES = {part[0] for parts in DYE_PARTS.values() for part in parts}
 
@@ -776,20 +774,6 @@ def _draw_toggle(painter, box: QtCore.QRectF, sprites, on: bool):
     if on and tick is not None:
         unit = box.width() / 34
         _draw_fit(painter, box.adjusted(-2 * unit, -6 * unit, 6 * unit, 0), tick)
-
-
-def _tinted(pixmap: QtGui.QPixmap, color: QtGui.QColor) -> QtGui.QPixmap:
-    """The sprite with its colours multiplied by color, as the game tints a sprite."""
-    out = QtGui.QPixmap(pixmap.size())
-    out.fill(QtCore.Qt.GlobalColor.transparent)
-    painter = QtGui.QPainter(out)
-    painter.drawPixmap(0, 0, pixmap)
-    painter.setCompositionMode(QtGui.QPainter.CompositionMode.CompositionMode_Multiply)
-    painter.fillRect(out.rect(), color)
-    painter.setCompositionMode(QtGui.QPainter.CompositionMode.CompositionMode_DestinationIn)
-    painter.drawPixmap(0, 0, pixmap)  # back to the sprite's own outline
-    painter.end()
-    return out
 
 
 # The classes live in topic modules now (they import the groundwork above, so they come last); imported here
