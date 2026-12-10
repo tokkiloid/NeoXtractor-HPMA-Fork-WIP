@@ -16,6 +16,7 @@ from gui.widgets.creator_pointer import follow
 from gui.widgets.face_makeup_widgets import (
     DYE_PARTS,
     DYE_PICKED,
+    DYE_SWATCH,
     DYE_TEMPLATE,
     DYE_UNSET,
     GOLD,
@@ -31,7 +32,6 @@ from gui.widgets.face_makeup_widgets import (
     _drawn_bounds,
     _sprite,
     _tall_box,
-    _tinted,
     _wide,
     gu,
     tuned,
@@ -401,18 +401,22 @@ class _RoundButton(_Grows, QtWidgets.QAbstractButton):
             parts.append(DYE_PICKED)
         if any(_sprite(self.sprites, part[0]) is None for part in parts):
             return False
-        width, height, scale = DYE_TEMPLATE
-        unit = self.width() / (height * scale) * self.grown()
+        width, height = DYE_TEMPLATE
+        unit = self.width() / height * self.grown()
         middle = QtCore.QRectF(self.rect()).center()
         for name, (w, h), size, (x, y) in parts:
             pixmap = _sprite(self.sprites, name)
-            if name == "pic_chuangjue_fuse_1":
-                pixmap = _tinted(pixmap, QtGui.QColor(self.color) if self.color else QtGui.QColor(*DYE_UNSET))
-            w, h = w * size * scale * unit, h * size * scale * unit
-            at = QtCore.QPointF(
-                middle.x() + (x - width / 2) * scale * unit, middle.y() - (y - height / 2) * scale * unit
-            )
+            w, h = w * size * unit, h * size * unit
+            at = middle + QtCore.QPointF((x - width / 2) * unit, (height / 2 - y) * unit)
             painter.drawPixmap(QtCore.QRectF(at.x() - w / 2, at.y() - h / 2, w, h), pixmap, QtCore.QRectF(pixmap.rect()))
+        if self.dye == "dye":
+            # Paint the selected RGB over the decorative frame so its shading cannot tint the swatch.
+            diameter, (x, y) = DYE_SWATCH
+            at = middle + QtCore.QPointF((x - width / 2) * unit, (height / 2 - y) * unit)
+            radius = diameter * unit / 2
+            painter.setPen(QtCore.Qt.PenStyle.NoPen)
+            painter.setBrush(QtGui.QColor(self.color) if self.color else QtGui.QColor(*DYE_UNSET))
+            painter.drawEllipse(at, radius, radius)
         return True
 
     def paintEvent(self, _event):
