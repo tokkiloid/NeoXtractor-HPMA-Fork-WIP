@@ -207,22 +207,25 @@ class AnimationExportDialog(QtWidgets.QDialog):
         export_animations(self.main_window, self.game, sex, names, fmt, self.options)
 
 
-def export_animations(main_window, game, sex: str, names: list[str], fmt: str, options=None, props=()) -> None:
-    """Animations of the player character as VMD, GLB or FBX; props: pieces keyed in a single VMD."""
+def export_animations(main_window, game, sex: str, names: list[str], fmt: str, options=None, props=(), wearer=None):
+    """
+    Animations of the player character as VMD, GLB or FBX; props: pieces keyed in a single VMD. wearer: the body they
+    are for, when it plays the other sex's version.
+    """
     from gui.widgets.character_exports import start_export
 
     def build(progress, cancelled, report, target):
         from core.mesh_converter import character_anim as ca
+        from core.npk.game_xml import reader
         from core.npk.stage_export import StageLoader
 
         progress("Reading the skeleton…", 0, len(names))
         index = _index(game, options)
 
-        def read(path):
-            found = index.read(path)
-            return found[0] if found else None
-
+        read = reader(index)
         skeleton = ca.load_skeleton(read, sex)
+        moved = wearer not in (None, sex)
+        worn = ca.load_skeleton(read, wearer) if moved else None
         models = {}
         loader = StageLoader(index) if fmt != "vmd" else None
 
@@ -237,7 +240,8 @@ def export_animations(main_window, game, sex: str, names: list[str], fmt: str, o
                 raise InterruptedError
             progress(f"{name}  ({number + 1}/{len(names)})", number, len(names))
             try:
-                clip = ca.load_clip(read, sex, name, skeleton)
+                clip = (ca.load_worn_clip(read, sex, name, skeleton, wearer, worn) if moved
+                        else ca.load_clip(read, sex, name, skeleton))
             except ValueError as exc:
                 if "Unsupported" in str(exc):
                     unsupported.append(name)
@@ -250,13 +254,14 @@ def export_animations(main_window, game, sex: str, names: list[str], fmt: str, o
             out = os.path.join(target, ca.safe_name(name))
             try:
                 if fmt == "vmd":
-                    _path, scales = ca.write_vmd(clip, skeleton, out + ".vmd", props if len(names) == 1 else ())
+                    _path, scales = ca.write_vmd(clip, clip.skeleton, out + ".vmd", props if len(names) == 1 else ())
                     scaled += scales
                 else:
                     kind = fmt.split("_")[0]  # glb or fbx
                     character = fmt.endswith("_character")
                     writer = ca.write_fbx if kind == "fbx" else ca.write_glb
-                    writer(read_model, clip, sex, out + ("_character." if character else ".") + kind, character)
+                    out += ("_character." if character else ".") + kind
+                    writer(read_model, clip, wearer or sex, out, character)
             except Exception as exc:
                 report.append(f"{name}: {exc}")
                 continue

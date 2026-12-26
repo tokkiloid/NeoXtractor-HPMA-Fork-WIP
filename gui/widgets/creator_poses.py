@@ -104,7 +104,7 @@ class CreatorPoses:
             self._owl_quiet = True
             owl.setCurrentIndex(1)
         name = self.pose_clip_name()
-        key = (self._sex(), name) if name else None
+        key = self._pose_key(name) if name else None
         if key is None or key in cache_of(self, "pose_clips"):
             self._update_3d()
             return

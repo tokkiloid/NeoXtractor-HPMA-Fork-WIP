@@ -46,6 +46,7 @@ class Look:
     eyetype: Option | None = None  # eye meshes (*_eye_l / *_eye_r): iris pattern
     eyecolor: Option | None = None  # eye meshes: iris colour
     flipped: bool = False  # a blush / face decal for one side of the face is on the other one
+    ghost: int | None = None  # the special skin the worn outfit gives: a scheme of ghost_data (1 the ghost)
 
 
 def srgb_to_linear(c):
@@ -256,11 +257,10 @@ class MakeupLibrary:
 
     def lens_layers(self, look: Look, right: bool = False) -> dict | None:
         """
-        The look's iris pattern layers, to draw them moving as the game does (its DynamicPatternFunction):
-        {"pattern": path, "ring": path, "layers": ((kind, tiling, tiling 2, speed), (offset x, offset y, ring
-        channel, blend), (r, g, b)) for each of the four}, or None when none moves. Kinds: 0 spins, 1 spreads out
-        in rings, 2 scrolls (along the offset), 3 pulses between the two tilings. Some lenses carry moving
-        settings over an empty pattern picture: nothing moves, None.
+        The look's iris pattern layers, drawn moving as the game does: {"pattern": path, "ring": path, "layers":
+        ((kind, tiling, tiling 2, speed), (offset x, offset y, ring channel, blend), (r, g, b)) for each of four}, or
+        None when none moves (some have moving settings over an empty picture). Kinds: 0 spins, 1 spreads in rings, 2
+        scrolls, 3 pulses.
         """
         if look.eyetype is None:
             return None
@@ -289,10 +289,9 @@ class MakeupLibrary:
 
     def bake_eye(self, look: Look, report: list | None = None, right: bool = False, pattern: bool = True):
         """
-        The iris texture of the separate eye meshes (*_eye_l / *_eye_r) for the look's eye type and colour,
-        or None when the look sets neither. Animated iris patterns are baked at their first frame; pattern=False
-        leaves them out (they are drawn moving over it, see lens_layers). right: the right eye's colour of a
-        two-coloured iris.
+        The iris texture of the separate eye meshes for the look's eye type and colour, or None when it sets neither.
+        Moving patterns are baked at their first frame, or left out (pattern=False). right: the right eye's of two
+        colours.
         """
         from PIL import Image
 
@@ -307,10 +306,8 @@ class MakeupLibrary:
 
     def lens_frames(self, look: Look, right: bool = False, step: float = 0.08, tick=None):
         """
-        The moving lens as frames of the whole iris texture (PIL), step seconds apart, over the loop that best
-        brings its layers back to the start (lens_loop); None when nothing moves. Only the part of the texture
-        the pattern reaches is worked out again for each frame. tick(done, count), if given, is called after each
-        frame (it may raise to stop).
+        The moving lens as frames of the whole iris texture (PIL), step seconds apart, over the loop that best closes
+        (lens_loop); None when nothing moves. tick(done, count) is called after each frame (it may raise to stop).
         """
         from PIL import Image
 
@@ -534,10 +531,8 @@ class MakeupLibrary:
 
     def bake_eyebrow(self, folder: str, sex: str, look: Look, report: list | None = None):
         """
-        The separate eyebrow mesh's texture recoloured as the game's eyebrow shader does
-        (shader/cartoon_eyebrow_common2.hlsl): brightness/contrast, then four tints through the face's
-        eyebrow mask (<face>_eyebrow_01, eyebrow_mask_split_data.json) with colours from
-        eyebrow_color_split_data.json. None when the look has no eyebrow colour or the face has no eyebrow mesh.
+        The separate eyebrow mesh's texture recoloured as cartoon_eyebrow_common2.hlsl does: brightness/contrast, then
+        four tints through the face's eyebrow mask. None without an eyebrow colour or an eyebrow mesh.
         """
         from PIL import Image
 
@@ -722,12 +717,10 @@ class MakeupLibrary:
         self, folder: str, sex: str, look: Look, base_texture: str | None = None, report: list | None = None
     ) -> dict:
         """
-        The makeup on its own, {name: image}, each as big as the face texture and in the same place: "face" (the
-        texture without makeup), then what the look wears of lips, eyebrow, blush and eyeshadow (in the order they go
-        on), and "all" of them in one. Over "face" in normal mode, "all" gives the baked texture. So do the others,
-        but for small differences where they overlap: each is made on bare skin, so that it can be changed or left
-        out on its own. One-sided items come as <name>_left / <name>_right (left = the face's +X half), and so does
-        "all" then; a bare side has no image.
+        The makeup on its own, {name: image}, in the face texture's size and place: "face" (without makeup), what is
+        worn of lips, eyebrow, blush and eyeshadow (in order), and "all" in one. Over "face" in normal mode, "all"
+        gives the baked texture; the single ones differ slightly where they overlap, each being made on bare skin.
+        One-sided items come as <name>_left / <name>_right (left: the face's +X half); a bare side has no image.
         """
         sides = ("left", "right") if self.needs_split(look, folder, sex) else (None,)
         found = {side: {} for side in sides}
@@ -738,7 +731,7 @@ class MakeupLibrary:
             layers["face"] = _baked_image(steps[0][1], alpha)
             for name in LAYERS:
                 if getattr(look, name) is not None:
-                    only = Look(skin=look.skin, flipped=look.flipped, **{name: getattr(look, name)})
+                    only = Look(skin=look.skin, flipped=look.flipped, ghost=look.ghost, **{name: getattr(look, name)})
                     _alpha, alone = self._bake_steps(folder, sex, only, base_texture, side, None)
                     if len(alone) > 1:  # (name, colours, weight): the bare skin, then the item
                         layers[name] = _lifted(alone[0][1], alone[1][1], alone[1][2])
@@ -760,9 +753,8 @@ class MakeupLibrary:
 
     def _bake_steps(self, folder, sex, look, base_texture, side, report):
         """
-        bake's work, one step at a time: (the texture's alpha, [(name, colours so far, weight)...]), starting with
-        ("face", the skin alone, None). weight: how much each pixel is painted over with a colour of its own, or
-        None for a step that tints what is there. Every worn item is a step, in the order they go on.
+        bake's work, a step per worn item in the order they go on: (the texture's alpha, [(name, colours so far,
+        weight)...]), from ("face", the skin alone, None). weight: how much a pixel is painted over; None for a tint.
         """
         report = report if report is not None else []
         s, number = SEXES[sex], face_number(folder) or 1
@@ -787,7 +779,8 @@ class MakeupLibrary:
                 adjusted = np.clip(adjusted - 0.5 + 0.5, 0, 1)  # BaseFaceMapContrast 1
                 rgb = np.where(tint[..., 3:4] > 0.0001, adjusted, rgb)
         albedo = srgb_to_linear(rgb)
-        steps = [("face", albedo, None)]
+        haunted = self._ghost_skin(look, s)
+        steps = [("face", haunted(albedo), None)]
 
         # Lips / eyebrows through the tint mask (LUT_TINT)
         if look.lips is not None or look.eyebrow is not None:
@@ -804,12 +797,12 @@ class MakeupLibrary:
                     data = self.mp("mouth_color")
                     values = data.get(f"{s}{color:08d}{self.scheme(look.lips.row, number):03d}") or data.get(
                         f"{s}{color:08d}001"
-                    )
+                    ) or self._other_lips(color, folder, sex, mask)
                     if values:
                         tint_b, type_b, power, factor = np.asarray(values[2][:3]), values[3], values[4], values[5]
                         src = src + (blend_color(src, tint_b, type_b) - src) * mask[..., 2:3]
                         src = self._lip_texture(src, values, width, height)
-                        steps.append(("lips", src * np.power(np.maximum(albedo, 1e-6), power) * factor, None))
+                        steps.append(("lips", haunted(src * np.power(np.maximum(albedo, 1e-6), power) * factor), None))
                 if look.eyebrow is not None:
                     values = self.mp("eyebrow_color").get(str(look.eyebrow.row.get("eyebrow_color")))
                     if values:
@@ -820,8 +813,10 @@ class MakeupLibrary:
                             base_brow = np.clip(np.clip(np.power(luma + 0.5, contrast) - 0.5, 0, 1) * intensity, 0, 1)
                             base_brow = np.repeat(base_brow, 3, -1)
                         src = src + (blend_color(base_brow, np.asarray(tint_a[:3]), type_a) - src) * mask[..., 3:4]
-                        steps.append(("eyebrow", src * np.power(np.maximum(albedo, 1e-6), power) * factor, None))
+                        brows = src * np.power(np.maximum(albedo, 1e-6), power) * factor
+                        steps.append(("eyebrow", haunted(brows), None))
                 albedo = src * np.power(np.maximum(albedo, 1e-6), power) * factor
+        albedo = haunted(albedo)
 
         # Stamps (FaceMaskTex2 then FaceMaskTex)
         v, u = np.mgrid[0:height, 0:width]
@@ -858,6 +853,55 @@ class MakeupLibrary:
             steps.append((stamp["kind"], albedo, sample[..., 3] * k[..., 0] if stamp["blend"] else None))
         return base[..., 3:4], steps
 
+    def _ghost_skin(self, look: Look, s: int):
+        """
+        The ghost skin's colours (cartoon_face GetAlbedo, GhostEnable): most colour goes from the skin, lips and brows.
+        BlackEyeLipstick is not made, as no outfit gives it.
+        """
+        values = self.mp("ghost").get(f"{s}{look.ghost:08d}001") if look.ghost else None
+        if not values or not values[3]:
+            return lambda albedo: albedo
+        saturation, contrast = values[7:9]
+
+        def haunted(albedo):
+            grey = (albedo * [0.2125, 0.7145, 0.0721]).sum(-1, keepdims=True)
+            albedo = grey + (albedo - grey) * saturation
+            return albedo + np.clip(albedo - 0.5, 0, 1) * contrast
+
+        return haunted
+
+    def _other_lips(self, color: int, folder: str, sex: str, mask):
+        """
+        A lip colour only the other sex has (non-binary), or None: its entry, with the texture's box moved from that
+        sex's first face onto this face by their tint masks.
+        """
+        other = "female" if sex == "male" else "male"
+        values = self.mp("mouth_color").get(f"{SEXES[other]}{color:08d}001")
+        if not values or len(values) < 22 or not values[16] or not values[17]:
+            return values or None
+        parent, _name = folder.rsplit("\\", 1) if "\\" in folder else ("", folder)
+        swapped = parent.replace("\\boy\\", "\\girl\\") if other == "female" else parent.replace("\\girl\\", "\\boy\\")
+        reference = self.tint_mask(f"{swapped}\\{other}_body_01", other)
+        if reference is None:
+            return None
+        height, width = mask.shape[:2]
+        theirs, ours = _lips_box(_resize(reference, width, height)), _lips_box(mask)
+        if theirs is None or ours is None:
+            return None
+        scale_u, scale_v, offset_u, offset_v = values[18:22]
+        u0, u1 = -0.01 * offset_u / scale_u, (1 - 0.01 * offset_u) / scale_u
+        v0, v1 = offset_v - scale_v * 0.005, offset_v + scale_v * 0.005
+
+        def moved(x, axis):
+            low, high = theirs[axis], ours[axis]
+            return high[0] + (x - low[0]) * (high[1] - high[0]) / max(low[1] - low[0], 1e-6)
+
+        u0, u1, v0, v1 = moved(u0, 0), moved(u1, 0), moved(v0, 1), moved(v1, 1)
+        scale_u = 1 / max(u1 - u0, 1e-6)
+        values = list(values)
+        values[18:22] = [scale_u, (v1 - v0) * 100, -100 * u0 * scale_u, (v0 + v1) / 2]
+        return values
+
     def _lip_texture(self, src, values, width, height):
         """LIPS_BLEND_TEX: a lip texture over the mouth (most lip colours use an empty one)."""
         if len(values) < 22 or not values[16] or not values[17] or "black_with_alpha" in str(values[17]):
@@ -879,6 +923,15 @@ class MakeupLibrary:
         return src + (color - src) * sample[..., 3:4] * inside
 
 
+def _lips_box(mask):
+    """((u from, to), (v from, to)) of the lips on a tint mask (its third channel), or None."""
+    rows, columns = np.nonzero(mask[..., 2] > 0.3)
+    if not len(rows):
+        return None
+    height, width = mask.shape[:2]
+    return ((columns.min() / width, (columns.max() + 1) / width), (rows.min() / height, (rows.max() + 1) / height))
+
+
 LAYERS = ("lips", "eyebrow", "blush", "eyeshadow")  # makeup_layers' names, in the order they go on
 
 
@@ -891,9 +944,8 @@ def _baked_image(albedo, alpha):
 
 def _lifted(under, albedo, weight):
     """
-    The transparent image that, over `under` in normal mode, gives albedo (both unrounded: at a low opacity,
-    rounding would show as specks); None when nothing changes. weight is how opaque it should be; without one (a
-    tint) it is as see-through as can be, so the least skin comes with it.
+    The transparent image that gives albedo over `under` in normal mode (both unrounded, or low opacities show
+    specks); None when nothing changes. weight: how opaque; without one (a tint), as see-through as can be.
     """
     from PIL import Image
 

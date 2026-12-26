@@ -67,6 +67,18 @@ def load_clip(read, sex: str, name: str, skeleton) -> neox_anim.Clip:
     return clip
 
 
+def load_worn_clip(read, sex: str, name: str, skeleton, wearer: str, wearer_skeleton):
+    """load_clip of one sex's version of a clip, moved onto the other's body (moved_clip.MovedClip)."""
+    from core.mesh_converter.moved_clip import MovedClip
+
+    source = load_clip(read, sex, name, skeleton)
+    try:
+        own = load_clip(read, wearer, name, wearer_skeleton)
+    except (FileNotFoundError, ValueError):
+        own = None  # no version of the wearer's: the face and hair keep still
+    return MovedClip(source, own, wearer_skeleton, [mesh_bone_name(n) for n in wearer_skeleton.bone_names])
+
+
 def rest_worlds(skeleton) -> np.ndarray:
     """Column-vector model-space rest matrices of every skeleton bone."""
     local = np.tile(np.eye(4), (len(skeleton.bone_names), 1, 1))
@@ -118,7 +130,9 @@ def write_vmd(clip, skeleton, target, props=()) -> tuple[Path, bool]:
     if rigged:  # the hips move on センター, as in MMD motions
         names, keys = mmd_rig.hips_to_center(names, keys)
     path = vmd_export.write_vmd(target, Path(target).stem[:20], names, keys, ik_off=mmd_rig.IK_BONES if rigged else ())
-    scaled = bool(np.abs(clip.scales - skeleton.scales[None, : len(clip.bone_names)]).max() > 1e-3)
+    keyed = getattr(clip, "source", None) or clip  # a MovedClip has the scales of its emote
+    still = skeleton if keyed is clip else keyed.skeleton
+    scaled = bool(np.abs(keyed.scales - still.scales[None, : len(keyed.bone_names)]).max() > 1e-3)
     return path, scaled
 
 
