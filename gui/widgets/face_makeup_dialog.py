@@ -3152,13 +3152,16 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
         name = re.sub(r"\.(mesh|gim)$", "", items[0]["name"], flags=re.I)
         from pathlib import Path
 
-        from gui.widgets.face_makeup_data import save_flow_effects, save_flow_textures, save_lens_effects
+        from gui.widgets.face_makeup_data import (
+            save_flow_effects, save_flow_textures, save_lens_effects, save_mmd_shading,
+        )
 
-        library = self.library
+        library, worn = self.library, (self.face.currentData(), self._sex(), self.look())
 
-        def after(written, target, report, _progress, _cancelled):  # the outfits' flow light (and moving lenses)
+        def after(written, target, report, _progress, _cancelled):  # the shading, the outfits' flow light, the lenses
             target = Path(target)
-            if fmt == "pmx":  # ray-mmd materials, with their own pictures
+            if fmt == "pmx":  # the game's shading for MME, and ray-mmd materials, with their own pictures
+                save_mmd_shading(library, written, target, *worn, report)
                 save_lens_effects(library, written, str(target.parent / f"{target.stem}_textures"), report)
                 save_flow_effects(library, written, str(target.parent / f"{target.stem}_textures"), report)
             else:

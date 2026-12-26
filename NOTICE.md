@@ -50,7 +50,8 @@ The branch starts from NeoXtractor commit `e9b3cdb` (19 April 2026) and adds the
   `effect_shading.py`, `gui/widgets/effect_render.py`, `creator_effects.py`); character shading
   (`core/npk/cartoon_shading.py`, `gui/widgets/cartoon_render.py`: our own shaders, written to match the game's
   look); its Chinese texts (`core/language.py`, `language_zh.py`); character and animation exports
-  (`core/mesh_converter/*`, including the MME / ray-mmd materials in `mme_flow.py`, `mme_lens.py` and
+  (`core/mesh_converter/*`, including the MME / ray-mmd materials in `mme_toon.py`,
+  `mme_flow.py`, `mme_lens.py` and
   `ray_common.py`, and `gui/widgets/character_*`); the file list as folders (`gui/widgets/folder_view.py`); the
   Animations, Stages and Scene Viewer pages; item names in the Characters tab; the names of the game's sounds and the
   Audio page (`core/npk/wwise_names.py`, `gui/widgets/audio_page.py`); speed-ups (`core/fast_*.py`,

@@ -548,9 +548,12 @@ def export_face(
         written = writer(output, os.path.join(target, f"model.{fmt}"))
         if alone:
             write_props(library, alone, os.path.join(target, "props"), "fbx" if fmt == "fbx" else "", report)
-        from gui.widgets.face_makeup_data import save_flow_effects, save_flow_textures, save_lens_effects
+        from gui.widgets.face_makeup_data import (
+            save_flow_effects, save_flow_textures, save_lens_effects, save_mmd_shading,
+        )
 
-        if fmt == "pmx":  # ray-mmd materials, with their own pictures
+        if fmt == "pmx":  # the game's shading for MME, and ray-mmd materials, with their own pictures
+            save_mmd_shading(library, output, os.path.join(target, "model.pmx"), folder, sex, look, report)
             save_lens_effects(library, output, os.path.join(target, "model_textures"), report)
             save_flow_effects(library, output, os.path.join(target, "model_textures"), report)
         else:

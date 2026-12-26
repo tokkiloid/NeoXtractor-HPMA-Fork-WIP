@@ -1461,6 +1461,89 @@ def save_flow_textures(library, items, folder, report) -> int:
     return sum(done.values())
 
 
+def save_mmd_shading(library, items, target, face_folder, sex, look, report) -> str | None:
+    """
+    For a PMX (target): the game's shading as one MME effect, <name>_hpma.fx beside it, with its pictures in
+    <name>_textures\\hpma. Ice, fur and effect pieces keep MMD's own look. Returns the effect's path, if it has any part.
+    """
+    from pathlib import Path
+
+    from core.mesh_converter import bone_names, mme_toon
+    from core.mesh_converter.formats.pmx import _settings_manager
+    from core.mesh_converter.model_export import face_ranges
+    from core.npk.cartoon_shading import FUR, FX, ICE, LENS_BASE, wanted_textures
+    from gui.widgets.cartoon_render import material_data
+
+    target = Path(target)
+    folder = target.parent / f"{target.stem}_textures" / "hpma"
+    skin, tone = library.skin_shading(face_folder), library.skin_settings(face_folder, sex, look)
+    files, taken = {}, set()
+
+    def picture(path, image=None) -> str | None:  # its file from the effect's folder, or None when it can't be read
+        key = path.lower()
+        if key not in files:
+            image = image if image is not None else _read_texture(library, path)
+            files[key] = None
+            if image is None:
+                report.append(f"MME shading: {path} is not in the game files")
+            else:
+                stem = re.sub(r"[^A-Za-z0-9_-]+", "_", ntpath.basename(path).rsplit(".", 1)[0]) or "picture"
+                name, number = stem, 1
+                while name.lower() in taken:
+                    number += 1
+                    name = f"{stem}_{number}"
+                taken.add(name.lower())
+                folder.mkdir(parents=True, exist_ok=True)
+                image.save(folder / f"{name}.png")
+                files[key] = f"{folder.parent.name}/{folder.name}/{name}.png"
+        return files[key]
+
+    looks, plain, number = [], [], -1
+    for item in items:
+        if not len(item["mesh"].position):
+            continue  # as model_export.merge, which numbers the materials
+        name, parts = re.sub(r"\.(mesh|gim)$", "", item["name"], flags=re.I), item.get("parts") or []
+        is_face = re.match(r"(fe)?male_body_\d+", name.lower()) is not None and not item.get("body_piece")
+        shadings = item_shading(dict(item, parts=parts), skin, tone, is_face)
+        ranges = face_ranges(item["mesh"])
+        for place in range(len(ranges)):
+            number += 1
+            shading = shadings[place] if place < len(shadings) else None
+            title = name if len(ranges) == 1 else f"{name}_{place}"
+            if shading is None or shading["shader"] in (ICE, FUR, FX):
+                plain.append(title)
+                continue
+            pictures = {slot: picture(path) for slot, path in wanted_textures(shading).items()}
+            for slot, image in (shading.get("images") or {}).items():
+                lens = parts[place].get("lens") or {}
+                pictures[slot] = picture(f"{lens.get('name', title)}_{'iris' if slot == LENS_BASE else slot}", image)
+            pictures = {slot: file for slot, file in pictures.items() if file}
+            part = parts[place]
+            alpha, cutoff = part.get("alpha", "OPAQUE"), part.get("cutoff", 0.5)
+            fades = alpha == "MASK" and bool(shading["fades"])  # as the 3D view's parts
+            looks.append({
+                "number": number,
+                "name": title,
+                "rows": material_data(shading, pictures, fades),
+                "pictures": pictures,
+                "textured": part.get("image") is not None,
+                "cutoff": 0.004 if fades or alpha == "BLEND" else cutoff if alpha == "MASK" else 0.0,
+                "fades": fades or alpha == "BLEND",
+                "head": is_face or "_eye" in name.lower(),
+            })
+    if not looks:
+        return None
+    bones = (mme_toon.BODY_BONE, mme_toon.HEAD_BONE)
+    if not bone_names.enabled(_settings_manager()):
+        bones = ("bip001_spine1", "bip001_head")
+    path = target.with_name(f"{target.stem}_hpma.fx")
+    path.write_text(mme_toon.effect_text(looks, bones), encoding=mme_toon.ENCODING, newline="\r\n")
+    report.append(f"The game's shading for MMD: give the whole model {path.name} in MMEffect's Effect Assignment")
+    if plain:
+        report.append(f"MME shading: {', '.join(plain)} keep MMD's own look")
+    return str(path)
+
+
 def save_flow_effects(library, items, folder, report) -> int:
     """For a PMX: each flow-light part as a ray-mmd material (material_<name>.fx) with its pictures; returns the count."""
     import os
