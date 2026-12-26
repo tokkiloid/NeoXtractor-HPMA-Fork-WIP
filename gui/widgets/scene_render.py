@@ -87,17 +87,7 @@ float4 main(VSOut i) : SV_Target
 
 def _blob(array) -> ctypes.Array:
     array = np.ascontiguousarray(array)
-    return (ctypes.c_char * array.nbytes).from_buffer_copy(array.tobytes())
-
-
-def _hlsl_shader(stage, source: str) -> QtGui.QShader:
-    shader = QtGui.QShader()
-    shader.setStage(stage)
-    shader.setShader(
-        QtGui.QShaderKey(QtGui.QShader.Source.HlslShader, QtGui.QShaderVersion(50)),
-        QtGui.QShaderCode(QtCore.QByteArray(source.encode()), QtCore.QByteArray(b"main")),
-    )
-    return shader
+    return (ctypes.c_char * array.nbytes).from_buffer_copy(array)
 
 
 def _qsb_shader(name: str) -> QtGui.QShader:
@@ -124,6 +114,21 @@ def pil_to_qimage(image) -> QtGui.QImage:
     data = image.tobytes()
     qimage = QtGui.QImage(data, image.width, image.height, image.width * 4, QtGui.QImage.Format.Format_RGBA8888)
     return qimage.copy()
+
+
+def dress_parts(view, obj, infos) -> None:
+    """Give an object's parts their game materials and pictures. infos: StageLoader's, by part (None: left as it is)."""
+    for part, info in zip(obj.parts, infos or ()):
+        if not info:
+            continue
+        part.material = info.get("material") or part.material
+        if info.get("qimage") is not None:
+            texture = info.get("texture") or ""
+            part.texture_key = view.set_texture(
+                "game:" + (texture or f"{id(info)}"), info["qimage"], texture.rsplit("\\", 1)[-1]
+            )
+            part.alpha = info.get("alpha", "OPAQUE")
+            part.cutoff = info.get("cutoff", 0.5)
 
 
 def decode_image_bytes(data: bytes):
@@ -159,9 +164,12 @@ class ScenePart:
         self.fades = False  # see-through where its texture is, instead of cut out (cartoon shading only)
         self.ice = False  # shaded as the game's ice: drawn blended with its own shader
         self.fur = False  # shaded as the game's fur: its shells drawn blended (cartoon.FUR_SHELLS instances)
-        self.fx = ""  # shaded as one of the game's effects: drawn blended ("fx") or adding light ("fx_glow")
+        # shaded as one of the game's effects: blended ("fx"; "fx_solid" hides what is behind) or adding light ("fx_glow")
+        self.fx = ""
         self.cartoon_ubuf = None
         self.cartoon_srb = None
+        self.material_rows = None  # what its Material buffer holds (cartoon.material_data)
+        self.fading = False  # an effect on its whole piece changes it now (SceneObject.fade)
 
     def set_shading(self, shading: dict | None, textures: dict[str, str]):
         if shading != self.shading or textures != self.shading_textures:
@@ -172,14 +180,27 @@ class ScenePart:
     def release_shading(self):
         _destroy(self.cartoon_srb, self.cartoon_ubuf)
         self.cartoon_srb = self.cartoon_ubuf = None
-        self.fades = self.ice = self.fur = False
+        self.fades = self.ice = self.fur = self.fading = False
         self.fx = ""
+        self.material_rows = None
 
     def release(self):
         self.release_shading()
         _destroy(self.srb, self.ubuf)
         self.srb = self.ubuf = self.srb_texture = None
         self.dirty = True
+
+
+def faded_opacity(fade, time: float) -> float:
+    """An effect node's AlphaMtl at a time of its clip (fade: (start, life, ((phase, value), ...))); 0 off its life."""
+    start, life, keys = fade
+    age = time - start
+    if age < 0 or age > life or not keys:
+        return 0.0
+    phase = age / life
+    times = [t for t, _v in keys]
+    values = [v for _t, v in keys]
+    return float(min(max(np.interp(phase, times, values), 0.0), 1.0))
 
 
 class SceneObject:
@@ -194,11 +215,47 @@ class SceneObject:
         self.source = source
         self.visible = True
         self.group: str | None = None
+        # An effect playing on the whole piece (sfx_effects.ShaderControl): fade(the view's time) -> (opacity,
+        # dissolve) or None, the picture it dissolves by, and its opacity in the frame being drawn
+        self.fade = None
+        self.dissolve_picture: str | None = None
+        self.opacity = 1.0
         world = np.eye(4) if matrix is None else np.asarray(matrix, float)
-        self.mesh = mesh  # kept for exporting
         self.neox_matrix = world
         self.matrix = MIRROR @ world @ MIRROR
+        self._geometry(mesh)
+        faces = self.indices.reshape(-1, 3)
+        ranges = [part[1] for part in mesh.mesh] if mesh.mesh else [len(faces)]
+        self.parts: list[ScenePart] = []
+        start = 0
+        for number, face_count in enumerate(ranges):
+            face_count = min(face_count, len(faces) - start)
+            if face_count <= 0:
+                continue
+            self.parts.append(ScenePart(start * 3, face_count * 3, f"part {number}"))
+            start += face_count
 
+        self.clip = None
+        self._weighted = None  # the mesh whose bone weights are ready for pose()
+        self.pose_key = None  # equal for pieces pose() gives the same (copies of one model moving alike), None: unknown
+        self.vbuf = None
+        self.ibuf = None
+
+    def set_mesh(self, mesh):
+        """
+        The same model in a new shape (the body sliders): its geometry again, uploaded on the next frame; its parts,
+        textures and shading stay. The mesh is what gets exported.
+        """
+        self._geometry(mesh)
+        _destroy(self.vbuf, self.ibuf)
+        self.vbuf = self.ibuf = None
+        clip, self.clip = self.clip, None
+        if clip is not None:
+            self.set_animation(clip)
+
+    def _geometry(self, mesh):
+        """Vertices, triangles, bounds and rig lines of a mesh, in viewer space."""
+        self.mesh = mesh  # kept for exporting
         count = len(mesh.position)
         positions = np.asarray(mesh.position, np.float32).reshape(-1, 3) * np.float32([-1, 1, 1])
         normals = np.zeros((count, 3), np.float32)
@@ -212,16 +269,6 @@ class SceneObject:
         self.indices = faces.reshape(-1)
         self.vertex_count = count
         self.triangle_count = len(faces)
-
-        ranges = [part[1] for part in mesh.mesh] if mesh.mesh else [len(faces)]
-        self.parts: list[ScenePart] = []
-        start = 0
-        for number, face_count in enumerate(ranges):
-            face_count = min(face_count, len(faces) - start)
-            if face_count <= 0:
-                continue
-            self.parts.append(ScenePart(start * 3, face_count * 3, f"part {number}"))
-            start += face_count
 
         low, high = (positions.min(0), positions.max(0)) if count else (np.zeros(3), np.zeros(3))
         corners = np.array(
@@ -242,10 +289,21 @@ class SceneObject:
                     lines.append((*joints[bone, :3], *BONE_COLOR))
             if lines:
                 self.bone_lines = np.array(lines, np.float32)
+        self._rest_lines = self.bone_lines
 
-        self.clip = None
-        self.vbuf = None
-        self.ibuf = None
+    def play(self, clip) -> bool:
+        """Show the same piece under another clip, or standing still (None), as a new object would; False: it can't."""
+        moved = self.clip is not None
+        if clip is None:
+            self.clip = None
+            self.bone_lines = self._rest_lines
+        elif not self.set_animation(clip):
+            return False
+        if moved != (clip is not None):  # moving and still pieces have different kinds of buffers
+            _destroy(self.vbuf, self.ibuf)
+            self.vbuf = self.ibuf = None
+        self.fade, self.dissolve_picture, self.opacity = None, None, 1.0
+        return True
 
     def set_animation(self, clip) -> bool:
         """Bind a neox_anim.Clip; skinning is measured against this mesh's own bind pose."""
@@ -262,18 +320,32 @@ class SceneObject:
         self._inverse_binds = np.tile(np.eye(4), (len(binds), 1, 1))
         if usable.any():
             self._inverse_binds[usable] = np.linalg.inv(binds[usable])
+        if self._weighted is not mesh:
+            self._weigh(mesh)
+        motion = getattr(clip, "motion", None)
+        self.pose_key = motion and (motion, *(hash(values.tobytes()) for values in (
+            self.vertices, self._weights, self._used_bones, self._inverse_binds, self._skeleton_of_bone,
+            self._carried_by)))
+        return True
+
+    def _weigh(self, mesh):
+        """The mesh's bone weights as pose() multiplies them."""
         bones = len(mesh.bone_name)
         joints = np.array([list(b)[:4] + [bones] * (4 - len(b)) for b in mesh.vertex_bone], np.int64)
         weights = np.array([list(w)[:4] + [0.0] * (4 - len(w)) for w in mesh.vertex_weight], float)
         invalid = (joints < 0) | (joints >= bones)
-        self._joints = np.where(invalid, 0, joints)
-        # 32-bit, as the vertex buffer is: skinning each frame takes about half the time of 64-bit
-        self._weights = np.where(invalid, 0.0, weights).astype(np.float32)
-        self._rest_positions = np.hstack(
-            [np.asarray(mesh.position, float).reshape(-1, 3), np.ones((self.vertex_count, 1))]
-        ).astype(np.float32)
-        self._rest_normals = (self.vertices[:, 3:6] * np.array([-1.0, 1.0, 1.0], np.float32)).astype(np.float32)
-        return True
+        weights = np.where(invalid, 0.0, weights)
+        joints = np.where(invalid, 0, joints)
+        used = np.bincount(joints.reshape(-1), minlength=bones) > 0
+        self._used_bones = np.flatnonzero(used)
+        # (bones it uses, vertices), 32-bit as the vertex buffer is: one matrix product blends every vertex's bones
+        cells = (np.cumsum(used) - 1)[joints] * self.vertex_count + np.arange(self.vertex_count)[:, None]
+        size = len(self._used_bones) * self.vertex_count
+        blended = np.bincount(cells.reshape(-1), weights.reshape(-1), size).astype(np.float32)
+        self._weights = blended.reshape(len(self._used_bones), self.vertex_count)
+        self._rest_positions = np.asarray(mesh.position, np.float32).reshape(-1, 3).T.copy()
+        self._rest_normals = (self.vertices[:, 3:6] * np.array([-1.0, 1.0, 1.0], np.float32)).T.copy()
+        self._weighted = mesh
 
     def _nearest_animated(self, mesh) -> np.ndarray:
         """
@@ -305,17 +377,18 @@ class SceneObject:
         skin[mapped] = world[self._skeleton_of_bone[mapped]] @ self._inverse_binds[mapped]
         carried = self._carried_by >= 0
         skin[carried] = skin[self._carried_by[carried]]
-        # One blended 3x4 matrix per vertex, then one product: same result as weighting four transformed points,
-        # about five times faster
-        rows = skin[:, :3, :].astype(np.float32)
-        blend = np.einsum("nk,nkij->nij", self._weights, rows[self._joints])
-        positions = np.einsum("nij,nj->ni", blend, self._rest_positions)
-        normals = np.einsum("nij,nj->ni", blend[:, :, :3], self._rest_normals)
-        normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-9)
+        # One blended 3x4 matrix per vertex (its 12 numbers in rows: arrays over the vertices), then one product
+        rows = skin[self._used_bones, :3, :].reshape(-1, 12).astype(np.float32)
+        blend = (rows.T @ self._weights).reshape(3, 4, -1)
+        x, y, z = self._rest_positions
+        nx, ny, nz = self._rest_normals
+        normals = [row[0] * nx + row[1] * ny + row[2] * nz for row in blend]
+        length = np.maximum(np.sqrt(normals[0] ** 2 + normals[1] ** 2 + normals[2] ** 2), np.float32(1e-9))
         mirror = np.array([-1.0, 1.0, 1.0], np.float32)
         data = self.vertices.copy()
-        data[:, 0:3] = positions * mirror
-        data[:, 3:6] = normals * mirror
+        for axis, row in enumerate(blend):
+            data[:, axis] = (row[0] * x + row[1] * y + row[2] * z + row[3]) * mirror[axis]
+            data[:, 3 + axis] = normals[axis] / length * mirror[axis]
         if lines and len(self.bone_lines):
             joints = world[:, :3, 3] * mirror
             joints = np.hstack([joints, np.ones((len(joints), 1))]) @ self.matrix.T
@@ -370,6 +443,7 @@ class SceneRenderWidget(QtWidgets.QRhiWidget, CameraController):
         self._bone_vbuf = None
         self._bone_vertices = 0
         self.show_grid = True
+        self.spin_only = False  # a drag only turns the character round; no zoom, pan or keys (the tailor screen)
         self.frame_interval = 0  # milliseconds between an animation's frames (0: every screen refresh)
         self.kept_textures: set[str] = set()  # kept even while no part uses them
         self._cartoon = None  # the cartoon shading's pipelines and buffers (None: not available)
@@ -403,7 +477,12 @@ class SceneRenderWidget(QtWidgets.QRhiWidget, CameraController):
         self.focus(objects)
 
     def set_backdrop(self, image: QtGui.QImage):
-        """Show a picture behind the objects (an opaque view that looks see-through over what it pictures)."""
+        """Show a picture behind the objects (an opaque view that looks see-through over what it pictures); None: none."""
+        if image is None:
+            if self._backdrop["image"] is not None:
+                self._backdrop.update(image=None, dirty=False)
+                self.update()
+            return
         if self._backdrop["image"] is None or self._backdrop["image"] != image:
             self._backdrop.update(image=image, dirty=True)
             self.update()
@@ -418,6 +497,12 @@ class SceneRenderWidget(QtWidgets.QRhiWidget, CameraController):
         self.objects.append(obj)
         self._bones_dirty = True
         self.update()
+
+    def show_again(self, obj: SceneObject):
+        """An object of the view's that got another clip: posed anew, and last as if just added."""
+        self.objects.remove(obj)
+        self._posed_at = None
+        self.add_object(obj)
 
     def remove_objects(self, objects):
         doomed = {obj.id for obj in objects}
@@ -744,6 +829,7 @@ class SceneRenderWidget(QtWidgets.QRhiWidget, CameraController):
             made["fur"] = self._mesh_pipeline(True, fur, made["template"], True)  # each shell hides what is behind
             fx = [vertex, QtGui.QRhiShaderStage(Kind.Fragment, self._shader(Stage.FragmentStage, cartoon.FX_PIXEL_SHADER))]
             made["fx"] = self._mesh_pipeline(True, fx, made["template"], False)
+            made["fx_solid"] = self._mesh_pipeline(True, fx, made["template"], True)
             made["fx_glow"] = self._mesh_pipeline(True, fx, made["template"], False, adds=True)
         except Exception:
             get_logger().exception("The cartoon shading is not available; the plain look stays")
@@ -805,11 +891,29 @@ class SceneRenderWidget(QtWidgets.QRhiWidget, CameraController):
             part.release_shading()
             return
         part.ice, part.fur = ice, fur
-        part.fx = ("fx_glow" if part.shading.get("glows") else "fx") if fx else ""
+        kind = "fx_glow" if part.shading.get("glows") else "fx_solid" if part.shading.get("solid") else "fx"
+        part.fx = kind if fx else ""
+        part.material_rows = data
         updates.updateDynamicBuffer(part.cartoon_ubuf, 0, cartoon.MATERIAL_BYTES, _blob(data))
+
+    def _upload_fades(self, updates):
+        """The pieces an effect fades or dissolves as a whole, as they are now; back as they were after it."""
+        for obj in self.objects:
+            look = obj.fade(self.animation_time()) if obj.fade is not None and obj.visible else None
+            obj.opacity = 1.0 if look is None else look[0]
+            for part in obj.parts:
+                if part.cartoon_srb is None or part.material_rows is None or not (look or part.fading):
+                    continue
+                rows = part.material_rows
+                if look is not None:
+                    solid = part.alpha != "BLEND" and not part.fades
+                    rows = cartoon.faded_material(rows, part.shading["shader"], look, solid, part.shading_textures)
+                updates.updateDynamicBuffer(part.cartoon_ubuf, 0, cartoon.MATERIAL_BYTES, _blob(rows))
+                part.fading = look is not None
 
     def _upload_frame(self, updates) -> bool:
         """The cartoon shading's camera, light and time; True while a visible part's lights move."""
+        self._upload_fades(updates)
         shaded = [p for o in self.objects if o.visible for p in o.parts if p.cartoon_srb is not None]
         now = time.perf_counter()
         if not shaded:
@@ -824,7 +928,20 @@ class SceneRenderWidget(QtWidgets.QRhiWidget, CameraController):
         ambient = cartoon.AMBIENT if self.stage is None else self.stage.ambient
         data = np.array([eye.x(), eye.y(), eye.z(), self._shading_time, *ambient, 1.0], np.float32)
         updates.updateDynamicBuffer(self._cartoon["frame"], 0, cartoon.FRAME_BYTES, _blob(data))
-        return self.playing and any(part.moving for part in shaded)
+        fading = False
+        for obj in self.objects:
+            if not obj.visible:
+                continue
+            for part in obj.parts:
+                fade = (part.shading or {}).get("fade") if part.cartoon_srb is not None and part.fx else None
+                if fade is None:
+                    continue
+                length = float(getattr(obj.clip, "duration", 0.0) or 0.0)
+                now_in = self.animation_time() % length if length > 0 else self.animation_time()
+                row = cartoon.fx_data(dict(part.shading, opacity=faded_opacity(fade, now_in) * obj.opacity))[0]
+                updates.updateDynamicBuffer(part.cartoon_ubuf, 0, 16, _blob(np.asarray(row, np.float32)))
+                fading = True
+        return self.playing and (fading or any(part.moving for part in shaded))
 
     def _texture_for(self, key, updates):
         entry = self.textures.get(key) if key else None
@@ -927,6 +1044,11 @@ class SceneRenderWidget(QtWidgets.QRhiWidget, CameraController):
         backdrop = self._backdrop
         image = backdrop["image"]
         if image is None:
+            if backdrop["layers"]:  # taken away (set_backdrop(None))
+                for ubuf, srb in backdrop["layers"]:
+                    _destroy(srb, ubuf)
+                _destroy(backdrop["tex"])
+                backdrop.update(layers=[], tex=None)
             return
         Usage = QtGui.QRhiBuffer.UsageFlag
         if backdrop["quad"] is None:
@@ -1017,7 +1139,7 @@ class SceneRenderWidget(QtWidgets.QRhiWidget, CameraController):
         cb.setGraphicsPipeline(self._shadow_pipeline)
         cb.setViewport(viewport)
         for obj in self.objects:
-            if not obj.visible or obj.vbuf is None:
+            if not obj.visible or obj.vbuf is None or obj.opacity < 0.5:
                 continue
             cb.setVertexInput(0, [(obj.vbuf, 0)], obj.ibuf, 0, index_format)
             for part in obj.parts:
@@ -1091,10 +1213,12 @@ class SceneRenderWidget(QtWidgets.QRhiWidget, CameraController):
             for part in obj.parts:
                 if part.srb is None:
                     continue
+                if obj.opacity < 0.5 and (part.fur or not part.fading):
+                    continue  # it can't be drawn see-through: gone while it is mostly faded
                 own = (part.ice or part.fur or part.fx) and part.cartoon_srb is not None  # a shader of its own: blended
-                if part.alpha == "BLEND" or part.fades or own:  # in the piece's own order: the sort below keeps it
-                    blended.append((obj, part))
-                if part.alpha == "BLEND" or own:
+                if part.alpha == "BLEND" or part.fades or part.fading or own:
+                    blended.append((obj, part))  # in the piece's own order: the sort below keeps it
+                if part.alpha == "BLEND" or part.fading or own:
                     continue
                 if part.cartoon_srb is not None:
                     shaded.append((obj, part))
@@ -1121,7 +1245,8 @@ class SceneRenderWidget(QtWidgets.QRhiWidget, CameraController):
             )
             for obj, part in blended:
                 plain = part.cartoon_srb is None
-                name = part.fx or ("ice" if part.ice else "fur" if part.fur else "faded" if part.fades else "blended")
+                faded = part.fades or (part.fading and part.alpha != "BLEND")
+                name = part.fx or ("ice" if part.ice else "fur" if part.fur else "faded" if faded else "blended")
                 shaded_by = None if plain else self._cartoon[name]
                 cb.setGraphicsPipeline(shaded_by or self._blended)
                 cb.setViewport(viewport)
@@ -1206,13 +1331,17 @@ class SceneRenderWidget(QtWidgets.QRhiWidget, CameraController):
         if not self.playing and getattr(self, "_posed_at", None) == posed:
             return False
         self._posed_at = posed
+        alike = {}
         for obj in animated:
+            key = None if self.show_bones else obj.pose_key
             try:
-                data = obj.pose(now, self.show_bones)
+                data = alike[key] if key in alike else obj.pose(now, self.show_bones)
             except Exception:  # one broken clip stops only its own object, not the whole view
                 get_logger().exception("Could not pose %s", obj.name)
                 obj.clip = None
                 continue
+            if key is not None:
+                alike[key] = data
             updates.updateDynamicBuffer(obj.vbuf, 0, data.nbytes, _blob(data))
         if self.show_bones:
             self._bones_dirty = True
@@ -1227,7 +1356,12 @@ class SceneRenderWidget(QtWidgets.QRhiWidget, CameraController):
         self.update()
 
     def mouseMoveEvent(self, event):
-        if self.stage_camera is not None:
+        if self.spin_only:
+            moved = event.position() - self._last_mouse_pos
+            self._last_mouse_pos = event.position()
+            if self._mouse_pressed_buttons[QtCore.Qt.MouseButton.LeftButton]:
+                self.camera.yaw = (self.camera.yaw + moved.x() * 0.5) % 360.0
+        elif self.stage_camera is not None:
             self._stage_dragged(event)
         else:
             self._camera_mouse_moved_event(event)
@@ -1243,6 +1377,8 @@ class SceneRenderWidget(QtWidgets.QRhiWidget, CameraController):
             self.stage_camera.look(moved.y() / max(1, self.height()))
 
     def wheelEvent(self, event):
+        if self.spin_only:
+            return
         if self.stage_camera is not None:
             self.stage_camera.zoom(event.angleDelta().y() / 120.0)
         else:
@@ -1250,6 +1386,8 @@ class SceneRenderWidget(QtWidgets.QRhiWidget, CameraController):
         self.update()
 
     def keyPressEvent(self, event):
+        if self.spin_only:
+            return
         if event.key() == QtCore.Qt.Key.Key_F:
             self.focus()
         if self.stage_camera is None:  # the other keys move or turn the camera, which a flat room can't follow

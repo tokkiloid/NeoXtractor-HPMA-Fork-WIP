@@ -35,8 +35,17 @@ def read_entry_data(archive, index: int) -> bytes:
     return bytes(entry.data)
 
 
+def picked_rows(main_window) -> list[int]:
+    """The files picked in the main window's file list, or in its folders when they are showing."""
+    folders = getattr(main_window, "folder_view", None)
+    if folders is not None and main_window.left_content.currentWidget() is folders.tree:
+        return folders.picked_rows()
+    view = getattr(main_window, "list_widget", None)
+    return sorted({index.row() for index in view.selectionModel().selectedIndexes()}) if view is not None else []
+
+
 def selected_mesh_specs(main_window) -> list[tuple[str, int, str | None]]:
-    """Meshes selected in the main window: the Characters tree when it is showing, else the file list."""
+    """Meshes selected in the main window: the Characters tree when it is showing, else the files or folders."""
     app = QtWidgets.QApplication.instance()
     archive = app.property("npk_file") if app is not None else None
     if main_window is None or archive is None:
@@ -51,9 +60,7 @@ def selected_mesh_specs(main_window) -> list[tuple[str, int, str | None]]:
             if index is not None and str(path or "").lower().endswith(".mesh"):
                 specs.append((str(path).rsplit("\\", 1)[-1], int(index), str(path)))
     else:
-        view = getattr(main_window, "list_widget", None)
-        rows = sorted({index.row() for index in view.selectionModel().selectedIndexes()}) if view is not None else []
-        for row in rows:
+        for row in picked_rows(main_window):
             entry = archive.peek_entry(row) if hasattr(archive, "peek_entry") else archive.entries.get(row)
             extension = (getattr(entry, "extension", "") or "").lower() if entry is not None else ""
             name = getattr(entry, "filename", "") or f"entry {row}"
@@ -92,9 +99,8 @@ def _emit(job_id: int, signal: str, *args) -> None:
 
 def start_export(parent, kind: str, default_name: str, build, after=None) -> None:
     """
-    Ask for a target file, then run build(progress, cancelled, report) -> items and
-    write one .glb or .pmx in the background with a progress dialog. after(items, target, report, progress,
-    cancelled), if given, runs once the file is written (extra files beside it).
+    Ask for a target file, then run build(progress, cancelled, report) -> items and write one file in the background.
+    after(items, target, report, progress, cancelled), if given, runs once it is written (extra files beside it).
     """
     from core.mesh_converter import model_export
 
@@ -278,14 +284,18 @@ def is_character_path(path) -> bool:
     return bool(path) and str(path).lower().startswith("model\\character\\appearance\\")
 
 
-def with_body_size(index, items, mesh_paths, report):
-    """items in the chosen body size (unchanged for Original, or when nothing here is a character part)."""
-    if index is None or not body_size_adult() or not any(is_character_path(p) for p in mesh_paths):
-        return items
+def with_body_size(index, items, mesh_paths, report, shape=None):
+    """
+    items in the chosen body size and the Creator's body sliders (shape); unchanged for Original without sliders, or
+    when nothing here is a character part.
+    """
     from core.mesh_converter import body_size
 
+    adult, shape = body_size_adult(), body_size.clean_shape(shape)
+    if index is None or not (adult or shape or body_size.head_moves(mesh_paths)) or not any(is_character_path(p) for p in mesh_paths):
+        return items
     try:
-        return body_size.adult_items(lambda p: (index.read(p) or (None,))[0], items, mesh_paths, report)
+        return body_size.adult_items(lambda p: (index.read(p) or (None,))[0], items, mesh_paths, report, shape, adult)
     except Exception as exc:
         report.append(f"Adult size could not be applied: {exc}")
         return items
@@ -293,9 +303,8 @@ def with_body_size(index, items, mesh_paths, report):
 
 def outfit_body_items(loader, mesh_path: str, exclude=()) -> list[dict]:
     """
-    The skin an outfit is worn with, as export items. Each outfit folder holds <outfit>_body.gim,
-    which points at a mesh in only_body (body, hands, neck) and skins it with the outfit's own
-    <outfit>_body.mtg, so the piece comes out with the right texture.
+    The skin an outfit is worn with, as export items: its folder's <outfit>_body.gim points at a mesh in only_body and
+    skins it with the outfit's own <outfit>_body.mtg.
     """
     import xml.etree.ElementTree as ET
 
@@ -317,19 +326,31 @@ def outfit_body_items(loader, mesh_path: str, exclude=()) -> list[dict]:
     return [{"name": target.rsplit("\\", 1)[-1].rsplit(".", 1)[0], "mesh": model[0], "parts": model[1]}]
 
 
-def export_character_selection(main_window, kind: str) -> None:
-    """Export the meshes selected in the Characters tree (whole folders included) as one file."""
+def _selected_meshes(main_window):
+    """
+    (Characters window, open archive, selected tree items, [(index, path)] of the .mesh files in them, by path), or
+    None when the window or an archive isn't open.
+    """
     characters = getattr(main_window, "_character_folders_window", None)
     app = QtWidgets.QApplication.instance()
     archive = app.property("npk_file") if app is not None else None
     if characters is None or archive is None:
-        return
+        return None
     selected = characters.tree.selectedItems()
     found = characters.entry_items(selected, True) or {}
     meshes = sorted(
         ((index, str(path)) for index, path in found.items() if str(path or "").lower().endswith(".mesh")),
         key=lambda item: item[1],
     )
+    return characters, archive, selected, meshes
+
+
+def export_character_selection(main_window, kind: str) -> None:
+    """Export the meshes selected in the Characters tree (whole folders included) as one file."""
+    picked = _selected_meshes(main_window)
+    if picked is None:
+        return
+    _characters, archive, selected, meshes = picked
     if not meshes:
         QtWidgets.QMessageBox.information(main_window, "Export", "The selection has no meshes.")
         return
@@ -497,26 +518,17 @@ def export_character_meshes_each(
     face_shapes: bool = False,
 ) -> None:
     """
-    Export the meshes under the Characters selection, one file at a time.
-
-    Writes <output>/<folder>/<mesh>/<mesh>.<fmt>, or one model per folder with per_folder. Textures the
-    metadata names but the model doesn't use go to <name>_textures/other. faces_only, hats_only and
-    face_shapes limit the export to faces, hats, or faces plus every face shape (<face>_shape_NN).
+    Export the meshes under the Characters selection to <output>/<folder>/<mesh>/<mesh>.<fmt>, or one model per folder
+    (per_folder). Textures the model doesn't use go to <name>_textures/other. faces_only, hats_only and face_shapes
+    (every <face>_shape_NN too) limit it.
     """
     faces_only = faces_only or face_shapes
     from gui.windows.character_folders_window import FOLDER_PATH_ROLE
 
-    characters = getattr(main_window, "_character_folders_window", None)
-    app = QtWidgets.QApplication.instance()
-    archive = app.property("npk_file") if app is not None else None
-    if characters is None or archive is None:
+    picked = _selected_meshes(main_window)
+    if picked is None:
         return
-    selected = characters.tree.selectedItems()
-    found = characters.entry_items(selected, True) or {}
-    meshes = sorted(
-        ((index, str(path)) for index, path in found.items() if str(path or "").lower().endswith(".mesh")),
-        key=lambda item: item[1],
-    )
+    characters, archive, selected, meshes = picked
     if faces_only:
         # A face folder sits directly in a "body" folder (only_body and other folders are not faces)
         per_folder = True
@@ -554,9 +566,8 @@ def export_character_meshes_each(
 
     def folders_for(folder):
         """
-        The game's folders from the selected folder down to `folder`, so the output mirrors them:
-        hat/male_hat_100_ng/mask/hair, not a flat hat/ where same-named hair masks of different
-        hats collide.
+        The game's folders from the selected one down to `folder`, so the output mirrors them and same-named meshes of
+        different hats don't collide.
         """
         for root in roots:
             if folder.lower() == root.lower() or folder.lower().startswith(root.lower() + "\\"):
@@ -764,18 +775,9 @@ def export_item_icons(main_window) -> None:
     Save every character item icon (image/clothes, image/face, image/hat_design_icon) as PNG under the game's own
     names and folders; export_selected_item_icons saves the selected items' icons under their item names.
     """
-    from core.npk.stage_export import game_root_for
+    from gui.widgets.character_anim_export import _game_folder, _game_options
 
-    app = QtWidgets.QApplication.instance()
-    archive = app.property("npk_file") if app is not None else None
-    game = game_root_for(archive.file_path) if archive is not None and getattr(archive, "file_path", None) else None
-    settings = app.property("settings_manager") if app is not None else None
-    if game is None and settings is not None:
-        try:
-            saved = settings.get("stage_export.game_folder", "")
-            game = game_root_for(os.path.join(saved, "res", "x")) if saved else None
-        except Exception:
-            game = None
+    game, options = _game_folder(), _game_options()
     if game is None:
         QtWidgets.QMessageBox.information(
             main_window,
@@ -785,10 +787,10 @@ def export_item_icons(main_window) -> None:
         return
 
     def build(progress, cancelled, report, target):
-        from core.npk.stage_export import PackIndex, decode_texture, read_options_for
+        from core.npk.stage_export import PackIndex, decode_texture
 
         progress("Reading the game's file list…", 0, 0)
-        index = PackIndex(game, read_options_for(archive))
+        index = PackIndex(game, options)
         prefixes = tuple(folder.lower() + "\\" for folder in ICON_FOLDERS)
         icons = sorted(
             path

@@ -12,6 +12,7 @@ import threading
 
 from PySide6 import QtCore, QtWidgets
 from core.logger import get_logger
+from core.npk.game_xml import reader
 from gui import addons
 from gui.utils.file_list_theme import follow_file_list_theme, tree_icons
 from gui.utils.page_filters import watch_page_filters
@@ -283,21 +284,12 @@ class AnimationsPage(QtWidgets.QWidget):
         )
         if not hasattr(self.view, "add_object"):
             return
-        from gui.widgets.scene_render import SceneObject
+        from gui.widgets.scene_render import SceneObject, dress_parts
 
         if self.preview_object is not None:
             self.view.remove_objects([self.preview_object])
         obj = SceneObject(clip_name, mesh, None, model_path, "")
-        for number, part in enumerate(obj.parts):
-            info = parts[number] if number < len(parts) else None
-            if info and info.get("qimage") is not None:
-                part.texture_key = self.view.set_texture(
-                    "game:" + (info.get("texture") or str(id(info))),
-                    info["qimage"],
-                    (info.get("texture") or "").rsplit("\\", 1)[-1],
-                )
-                part.alpha = info.get("alpha", "OPAQUE")
-                part.cutoff = info.get("cutoff", 0.5)
+        dress_parts(self.view, obj, parts)
         obj.set_animation(clip)
         self.preview_object = obj
         self.view.add_object(obj)
@@ -354,23 +346,13 @@ def _scan(pack, options, signals):
         pass
 
 
-def _reader(index):
-    """read(path) -> the file's bytes from the game index, or None."""
-
-    def read(path):
-        found = index.read(path)
-        return found[0] if found else None
-
-    return read
-
-
 def _preview_payload(index, group, clip_name, model_path):
     """((mesh, parts with QImages, clip, matched bones), error)."""
     from core.npk import anim_library
     from core.npk.stage_export import StageLoader
     from gui.widgets.scene_render import pil_to_qimage
 
-    read = _reader(index)
+    read = reader(index)
     try:
         clip = anim_library.load_clip(read, group, clip_name)
     except ValueError as exc:
@@ -413,7 +395,7 @@ def export_animation(main_window, index, group, clip_name, model_path, kind):
         from core.npk import anim_library
         from core.npk.stage_export import StageLoader
 
-        read = _reader(index)
+        read = reader(index)
         progress(f"Exporting {clip_name}…", 0, 1)
         clip = anim_library.load_clip(read, group, clip_name)
         safe = character_anim.safe_name(clip_name)

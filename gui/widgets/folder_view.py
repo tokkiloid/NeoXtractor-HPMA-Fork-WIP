@@ -303,6 +303,10 @@ class FolderView:
 
     # -- acting through the file list
 
+    def picked_rows(self) -> list[int]:
+        """The picked files and every file under the picked folders."""
+        return self._rows(self.tree.selectedItems())
+
     def _rows(self, items) -> list[int]:
         """The files of the items: a folder or a group stands for every file under it."""
         rows = []
@@ -332,7 +336,7 @@ class FolderView:
     def _menu(self, position):
         """The file list's menu, for the picked files and every file under the picked folders."""
         model = self.files.model()
-        rows = self._rows(self.tree.selectedItems())
+        rows = self.picked_rows()
         if model is None or not rows:
             return
         indexes = [model.index(row) for row in rows]
@@ -350,4 +354,7 @@ class FolderView:
         if len(indexes) == 1:
             menu.addSeparator()
             menu.addAction("Rename").triggered.connect(lambda: self.files.show_rename_dialog(indexes[0]))
+        from gui.widgets.scene_viewer import offer_scene_viewer
+
+        offer_scene_viewer(menu, self.window)
         menu.exec(self.tree.viewport().mapToGlobal(position))

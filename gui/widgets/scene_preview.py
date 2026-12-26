@@ -132,24 +132,12 @@ class ScenePreview(Viewer):
     def _loaded(self, generation, objects, report):
         if generation != self.generation or not hasattr(self.view, "add_object"):
             return
-        from gui.widgets.scene_render import SceneObject
+        from gui.widgets.scene_render import SceneObject, dress_parts
 
         for spec in objects:
             obj = SceneObject(spec["name"], spec["mesh"], spec.get("matrix"), spec.get("path"), "")
             obj.set_animation(spec.get("animation"))
-            for number, part in enumerate(obj.parts):
-                info = spec["parts"][number] if number < len(spec["parts"]) else None
-                if not info:
-                    continue
-                part.material = info.get("material") or part.material
-                if info.get("qimage") is not None:
-                    part.texture_key = self.view.set_texture(
-                        "game:" + (info.get("texture") or f"{id(info)}"),
-                        info["qimage"],
-                        (info.get("texture") or "").rsplit("\\", 1)[-1],
-                    )
-                    part.alpha = info.get("alpha", "OPAQUE")
-                    part.cutoff = info.get("cutoff", 0.5)
+            dress_parts(self.view, obj, spec["parts"])
             self.view.add_object(obj)
             self._objects.append(obj)
         self.view.show_bones = self.bones.isChecked()

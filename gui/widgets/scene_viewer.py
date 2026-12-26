@@ -12,6 +12,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from core.mesh_loader.loader import MeshLoader
 from core.logger import get_logger
 from gui.utils import scan_memory
+from gui.utils.file_list_theme import BranchArrowTree, follow_file_list_theme
 from gui.widgets.character_exports import (  # noqa: F401
     EACH_FORMATS,
     ITEM_INFO_LABEL,
@@ -35,6 +36,7 @@ from gui.widgets.scene_render import (  # noqa: F401
     SceneObject,
     SceneRenderWidget,
     decode_image_bytes,
+    dress_parts,
     pil_to_qimage,
     remember_texture,
 )
@@ -60,6 +62,9 @@ PART_ROLE = QtCore.Qt.ItemDataRole.UserRole + 1
 
 
 GROUP_ROLE = QtCore.Qt.ItemDataRole.UserRole + 2
+
+
+OPEN_UP_TO = 20  # files added at once whose parts are listed open; more would bury the files themselves
 
 
 class TexturePicker(QtWidgets.QDialog):
@@ -175,7 +180,8 @@ class SceneViewerWindow(QtWidgets.QMainWindow):
         panel = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(panel)
         layout.setContentsMargins(6, 6, 6, 6)
-        self.tree = QtWidgets.QTreeWidget()
+        self.tree = BranchArrowTree()  # its arrows show in every theme
+        follow_file_list_theme(self.tree)
         self.tree.setHeaderLabels(["Scene", "Texture"])
         self.tree.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection)
         self.tree.header().setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.Stretch)
@@ -247,6 +253,10 @@ class SceneViewerWindow(QtWidgets.QMainWindow):
         from gui.widgets.viewer_overlay import ViewOverlays
 
         self.overlays = ViewOverlays(self.view)
+        # the Creator's Body button and sliders, for a picked model with the game's human rig (scene_body)
+        from gui.widgets.scene_body import SceneBody
+
+        self.body = SceneBody(self)
         splitter.addWidget(panel)
         splitter.addWidget(self.view)
         splitter.setStretchFactor(1, 1)
@@ -352,33 +362,24 @@ class SceneViewerWindow(QtWidgets.QMainWindow):
         obj = SceneObject(name, mesh, matrix, path, source)
         obj.group = group
         obj.set_animation(animation)
-        for number, part in enumerate(obj.parts):
-            info = parts[number] if parts and number < len(parts) else None
-            if info is None:
-                continue
-            part.material = info.get("material") or part.material
-            if info.get("qimage") is not None:
-                part.texture_key = self.view.set_texture(
-                    "game:" + (info.get("texture") or f"{id(info)}"),
-                    info["qimage"],
-                    (info.get("texture") or "").rsplit("\\", 1)[-1],
-                )
-                part.alpha = info.get("alpha", "OPAQUE")
-                part.cutoff = info.get("cutoff", 0.5)
+        dress_parts(self.view, obj, parts)
         self._objects[obj.id] = obj
         self.view.add_object(obj)
         self._add_tree_item(obj)
         return obj
 
-    def add_baked_items(self, items, group=None):
-        """Add export items whose parts carry PIL images made in the app (kept as memory: textures)."""
+    def add_baked_items(self, items, group=None, shape=None):
+        """
+        Add export items whose parts carry PIL images made in the app (kept as memory: textures). shape: the
+        Creator's body sliders.
+        """
         added = []
         paths = [item.get("path") for item in items if item.get("path")]
-        if body_size_adult() and any(is_character_path(p) for p in paths):
+        if (body_size_adult() or shape) and any(is_character_path(p) for p in paths):
             # Same adult body as the rest of the character: the outfit already in the scene decides the plan
             scene_paths = [obj.path for obj in self._objects.values() if obj.path and "\\clothes\\" in obj.path.lower()]
             notes: list[str] = []
-            items = with_body_size(self._game_index(), items, scene_paths + paths, notes)
+            items = with_body_size(self._game_index(), items, scene_paths + paths, notes, shape)
             for note in notes:
                 get_logger().info("Scene Viewer: %s", note)
         for item in items:
@@ -400,10 +401,19 @@ class SceneViewerWindow(QtWidgets.QMainWindow):
             self.view.add_object(obj)
             self._add_tree_item(obj)
             added.append(obj)
+        self._open_added(group, added)
         if added:
             self.view.focus(added)
             self.view.update()
         return added
+
+    def _open_added(self, group, added):
+        """Show the list of what was just added: a group's models, or the parts of a few files."""
+        if group and added:
+            self._group_item(group).setExpanded(True)
+        elif len(added) <= OPEN_UP_TO:
+            for obj in added:
+                self._items[obj.id].setExpanded(True)
 
     def _group_item(self, group):
         for i in range(self.tree.topLevelItemCount()):
@@ -577,10 +587,7 @@ class SceneViewerWindow(QtWidgets.QMainWindow):
                 )
             )
         self._job_done()
-        if group:
-            item = self._group_item(group) if added else None
-            if item is not None:
-                item.setExpanded(False)
+        self._open_added(group, added)
         if added and (first or group):
             self.view.focus(added)
         self._summary()
@@ -946,6 +953,7 @@ class SceneViewerWindow(QtWidgets.QMainWindow):
         self.tree.blockSignals(False)
         self.view.remove_objects(objects)
         self._summary()
+        self.body.refresh()
         scan_memory.end()
 
 
@@ -1125,6 +1133,18 @@ def install(app) -> None:
             _wrap_file_list_menu(file_list, window)
 
 
+def offer_scene_viewer(menu, window) -> None:
+    """
+    "Add to Scene Viewer" in a file menu when meshes are picked, in place of "Open in Scene Viewer", which reads only
+    stages (.scn).
+    """
+    for action in [action for action in menu.actions() if action.text() == "Open in Scene Viewer"]:
+        menu.removeAction(action)
+    if selected_mesh_specs(window):
+        menu.addSeparator()
+        menu.addAction("Add to Scene Viewer", lambda: add_selection_to_viewer(window))
+
+
 def _wrap_file_list_menu(file_list, window):
     """The file list builds and runs its menu in one call, so add the item while that menu opens."""
     original = file_list.show_context_menu
@@ -1141,11 +1161,9 @@ def _wrap_file_list_menu(file_list, window):
             if (
                 isinstance(menu, QtWidgets.QMenu)
                 and not menu.property("scene_viewer_item")
-                and selected_mesh_specs(window)
             ):
                 menu.setProperty("scene_viewer_item", True)
-                menu.addSeparator()
-                menu.addAction("Add to Scene Viewer", lambda: add_selection_to_viewer(window))
+                offer_scene_viewer(menu, window)
 
         QtCore.QTimer.singleShot(0, add_item)
         original(position)
