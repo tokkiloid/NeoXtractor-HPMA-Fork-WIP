@@ -90,7 +90,7 @@ class HairDye:
         if base is None or mask is None:
             raise ValueError("this hairstyle's dye textures are missing")
         height, width = base.shape[:2]
-        mask = _resize(mask, width, height)
+        mask = _resize_mask(mask, width, height)
         albedo = srgb_to_linear(base[..., :3].astype(np.float64))
         c1, c2 = np.asarray(color1[:3], float), np.asarray(color2[:3], float)
         mid = (c1 + c2) * 0.5
@@ -106,6 +106,22 @@ class HairDye:
             alpha = _resize(source, width, height)[..., 3:4]
         out = np.dstack([linear_to_srgb(albedo), alpha])
         return Image.fromarray((np.clip(out, 0, 1) * 255 + 0.5).astype(np.uint8), "RGBA")
+
+
+def _resize_mask(mask: np.ndarray, width: int, height: int) -> np.ndarray:
+    """
+    The dye mask at the texture's size, colours alone: the masks' alpha is empty, and an RGBA resize weighs colours by
+    alpha.
+    """
+    if mask.shape[0] == height and mask.shape[1] == width:
+        return mask
+    from PIL import Image
+
+    rgb = Image.fromarray((np.clip(mask[..., :3], 0, 1) * 255).astype(np.uint8), "RGB").resize((width, height),
+                                                                                              Image.BILINEAR)
+    out = np.zeros((height, width, 4), np.float32)
+    out[..., :3] = np.asarray(rgb, np.float32) / 255.0
+    return out
 
 
 def hex_color(rgb) -> str:

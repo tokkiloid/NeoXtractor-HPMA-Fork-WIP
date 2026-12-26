@@ -1,12 +1,12 @@
 """
-The character code the Creator's window and the Favourite book's saved looks share (CharacterParts): what is worn,
-the playing pose and its props, the pieces as the 3D view shows them. Each user brings its own lists (face, hair,
-wardrobe, pose) and library; tests.test_look_list checks this code calls nothing only one of them has.
+The character code the Creator's window and the Favourite book's saved looks share (CharacterParts). Each user brings
+its own lists (face, hair, wardrobe, pose) and library; tests.test_look_list checks nothing else is called.
 """
 
 from __future__ import annotations
 
 import ntpath
+import re
 
 from core.caches import cache_of
 from core.logger import get_logger
@@ -16,18 +16,25 @@ from gui.widgets.face_makeup_data import (
     STANDARD_POSE,
     attachment_effects,
     effect_models,
+    emote_pieces,
+    emote_sex,
     choice_key,
     dress_face_items,
     dress_hair_items,
     dress_wardrobe_items,
+    dye_outfit_items,
+    outfit_dye_key,
     owl_clip,
     item_shading,
     pet_clip,
     not_brought,
+    on_socket,
+    own_idle_props,
     pose_items,
     prop_clip,
+    worn_pose_props,
 )
-from gui.widgets.face_makeup_widgets import SOCKETS_ROLE, TEXTURE_ROLE, POSE_ROLE, LEISURE_ROLE
+from gui.widgets.face_makeup_widgets import SOCKETS_ROLE, TEXTURE_ROLE, POSE_ROLE, LEISURE_ROLE, GHOST_ROLE
 
 
 def _choice_of(combo, flipped) -> tuple[str, str | None, tuple]:
@@ -40,6 +47,13 @@ def _choice_of(combo, flipped) -> tuple[str, str | None, tuple]:
     )
 
 
+def _counterpart(path: str, sex: str) -> str:
+    """The same piece in sex's own catalogue (female_clothes_298_fnlg in the girl folder -> male_clothes_298_fnlg)."""
+    if sex == "male":
+        return re.sub(r"(?i)(?<![a-z])female_", "male_", path.replace("\\girl\\", "\\boy\\"))
+    return re.sub(r"(?i)(?<![a-z])male_", "female_", path.replace("\\boy\\", "\\girl\\"))
+
+
 def _detail_key(option) -> str | None:
     """How a face detail (or None) is kept among what is flipped."""
     return f"detail|{option.id}" if option is not None else None
@@ -47,9 +61,8 @@ def _detail_key(option) -> str | None:
 
 class CharacterParts:
     """
-    The Creator's character put together: what is worn and played, and the pieces made from it. Shared by its window
-    (FaceMakeupDialog) and the Favourite book's saved looks (look_scene.LookScene), which each keep the state these
-    read (library, options, the picked lists, the loaded pieces and poses).
+    The Creator's character put together: what is worn and played, and the pieces made from it, for FaceMakeupDialog
+    and look_scene.LookScene, which each keep the state these read.
     """
 
     def _shadings(self) -> list:
@@ -59,25 +72,38 @@ class CharacterParts:
         tone = self.library.skin_settings(folder, self._sex(), self.look())
         return [(obj, item_shading(item, skin, tone, item["name"] in faces)) for item, obj in shown]
 
+    def _body_shape(self) -> dict:
+        """The body sliders (name -> factor; empty when none is moved)."""
+        from core.mesh_converter import body_size
+
+        return body_size.clean_shape(getattr(self, "body_shape", None))
+
     def _size_deformer(self):
-        """The body size II deform of the worn character when size II is chosen, else None (cached per outfit)."""
-        if not self._size_two() or self.library is None:
+        """
+        The body size II and body sliders' deform of the worn character when size II is chosen or a slider is moved,
+        else None (cached per outfit and shape).
+        """
+        adult, shape = self._size_two(), self._body_shape()
+        if self.library is None:
             return None
         from core.mesh_converter import body_size
 
         paths = tuple(self.wardrobe_paths()) + tuple(self.faces.get(self.face.currentData(), []))
+        if not (adult or shape or body_size.head_moves(paths)):  # (the head's move on the other catalogue's outfit)
+            return None
+        key = (paths, adult, tuple(sorted(shape.items())))
         cache = cache_of(self, "_size_cache")
-        if cache.get("paths") != paths:
+        if cache.get("paths") != key:
             notes = []
             try:
                 deformer, _source = body_size.deformer_for(
-                    lambda path: (self.library.index.read(path) or (None,))[0], list(paths), notes
+                    lambda path: (self.library.index.read(path) or (None,))[0], list(paths), notes, shape, adult
                 )
             except Exception as exc:
                 deformer = None
                 notes.append(str(exc))
             cache.clear()
-            cache.update(paths=paths, deformer=deformer, meshes={}, clips={})
+            cache.update(paths=key, deformer=deformer, meshes={}, clips={})
         return cache["deformer"]
 
     def _sized_items(self, items):
@@ -102,11 +128,33 @@ class CharacterParts:
 
         return face_sex(self.face.currentData() or "")
 
+    def _emote_sex(self) -> str:
+        """Whose version of the poses plays: the worn outfit's (face_makeup_data.emote_sex), else the body's."""
+        clothes = self.wardrobe.get("clothes")
+        return emote_sex(clothes.currentData() if clothes is not None else None, self._sex())
+
+    def _pose_key(self, name) -> tuple:
+        """What a pose's clip and props are kept under: (sex, clip), and the body when it is the other sex's."""
+        emote, sex = self._emote_sex(), self._sex()
+        return (emote, name) if emote == sex else (emote, name, sex)
+
     def look(self):
         from core.npk.face_makeup import Look
 
         picked = {kind: combo.currentData() for kind, combo in self.choices.items()}
-        return Look(skin=self.skin.currentData(), flipped=_detail_key(picked["blush"]) in self.flipped, **picked)
+        flipped = _detail_key(picked["blush"]) in self.flipped
+        return Look(skin=self.skin.currentData(), flipped=flipped, ghost=self._ghost(), **picked)
+
+    def _ghost(self) -> int | None:
+        """The special skin the worn outfit gives (face_makeup_data.ghost_of), or None."""
+        clothes = self.wardrobe.get("clothes")
+        if clothes is None or not clothes.currentData():
+            return None
+        return clothes.itemData(clothes.currentIndex(), GHOST_ROLE)
+
+    def _bake_is_current(self) -> bool:
+        """Whether the last bake was of the hairstyle worn now and the skin the worn outfit gives."""
+        return self._dye_is_for_worn_hair() and (self.dressed or {}).get("ghost") == self._ghost()
 
     def _worn(self):
         """The wardrobe slots with a piece on, without those the Hide popup hides."""
@@ -118,12 +166,47 @@ class CharacterParts:
 
     def wardrobe_choices(self) -> list[tuple[str, str | None, tuple]]:
         """(mesh path, recolour texture or None, attachment ids) of each piece worn (and not hidden)."""
-        worn = [_choice_of(combo, self.flipped) for combo in self._worn()]
+        worn = [self._own_props(choice) for choice in (_choice_of(combo, self.flipped) for combo in self._worn())]
         changed = self._transformed()
         return worn + [(piece, None, ()) for piece in (changed or {}).get("pieces", ())]
 
+    def _own_props(self, choice: tuple) -> tuple:
+        """
+        choice with the props of the wearer's own version of the piece, when it is the other catalogue's, as each
+        version lists only its own sex's props. What an outfit's poses bring stays the outfit's ("emote").
+        """
+        from core.mesh_converter.body_size import sex_of
+
+        path, texture, sockets = choice
+        sex = self._sex()
+        if not path or sex_of(path) in (None, sex):
+            return choice
+        own = _counterpart(path, sex).lower()
+        items = self.options.get("wardrobe", {}).get("items", {})
+        entry = next((e for kinds in items.values() for entries in kinds.values() for e in entries
+                      if str(e.get("path") or "").lower() == own), None)
+        flags = tuple(item for item in sockets if isinstance(item, tuple))  # ("flip",)
+        own_ids = tuple((entry or {}).get("sockets") or ()) if entry is not None else tuple(
+            item for item in sockets if not isinstance(item, tuple))
+        if "\\clothes\\" in path.lower():
+            kept = cache_of(self, "_emote_pieces")
+            if path not in kept:
+                listed = [item for item in sockets if not isinstance(item, tuple)]
+                kept[path] = (emote_pieces(self.library, path, listed), emote_pieces(self.library, path, own_ids))
+            theirs, mine = kept[path]
+            own_ids = tuple(item for item in own_ids if item not in mine)
+            if theirs:
+                flags += (("emote", sex_of(path), tuple(sorted(theirs))),)
+        elif entry is None:
+            return choice
+        return path, texture, own_ids + flags
+
     def _outfit_transform(self) -> dict | None:
         """The worn outfit's other look (face_makeup_data transform_of), or None."""
+        return (self._worn_outfit_entry() or {}).get("transform")
+
+    def _worn_outfit_entry(self) -> dict | None:
+        """The worn outfit's wardrobe entry (its colour's, when it has one), or None."""
         clothes = self.wardrobe.get("clothes")
         path = clothes.currentData() if clothes is not None and "clothes" not in getattr(self, "hidden_slots", ()) else None
         if not path:
@@ -131,8 +214,7 @@ class CharacterParts:
         texture = _choice_of(clothes, getattr(self, "flipped", {}))[1]
         entries = self.options.get("wardrobe", {}).get("items", {}).get(self._sex(), {}).get("clothes", [])
         found = [entry for entry in entries if entry["path"] == path]
-        entry = next((entry for entry in found if entry.get("texture") == texture), found[0] if found else None)
-        return (entry or {}).get("transform")
+        return next((entry for entry in found if entry.get("texture") == texture), found[0] if found else None)
 
     def _transformed(self) -> dict | None:
         """
@@ -194,6 +276,14 @@ class CharacterParts:
             return []
         return [tuple(pair) for pair in change.get("props", ())]
 
+    def _dye_is_for_worn_hair(self) -> bool:
+        """Whether the last bake was of the hairstyle worn now: an outfit's other look changes it by itself."""
+        return (self.dressed or {}).get("hair_of") == (self.worn_hair() or {}).get("folder")
+
+    def _dyed_hair(self):
+        """The worn hairstyle's dyed texture, or None (no dye, or the last bake was of another hairstyle)."""
+        return (self.dressed or {}).get("hair") if self._dye_is_for_worn_hair() else None
+
     def hair_path(self):
         """The hairstyle's mesh, or its trimmed version from the chosen hat."""
         hair = self.worn_hair()
@@ -243,29 +333,43 @@ class CharacterParts:
 
     def _pose_entry(self, name) -> dict | None:
         """
-        The poses() entry of a clip for the current sex, or None. An outfit's own idles have none: their props come
-        from the rig's Triggers, with the wand as in its idle.
+        The poses() entry of a clip for the sex whose version plays, or None. An outfit's own idles have none: their
+        props come from the rig's Triggers, with the wand as in its idle.
         """
-        entries = self.options.get("poses", {}).get(self._sex(), [])
+        sex = self._emote_sex()
+        entries = self.options.get("poses", {}).get(sex, [])
         found = next((entry for entry in entries if entry["clip"] == name), None) if name else None
         if found is None and name and str(name).lower().endswith("_off") and self._is_change_pose(name):
             on = str(name)[:-4] + "_on"  # the hood taken off: the pose of its putting on (no wand)
             found = next((dict(entry, clip=name) for entry in entries if entry["clip"].lower() == on.lower()), None)
-        if found is None and name and name in (self._leisure_clip(), self._own_idle()):
+        own = name and name in (self._leisure_clip(), self._own_idle())
+        if found is not None and own and found.get("props"):
+            clothes = self.wardrobe["clothes"]
+            sockets = clothes.itemData(clothes.currentIndex(), SOCKETS_ROLE) or ()
+            found = dict(found, props=worn_pose_props(self.library, sex, name, found["props"], sockets))
+        if found is None and own:
             from core.npk import accessory_sockets
 
             sockets = accessory_sockets.for_library(self.library)
-            files = list(sockets.triggers(self._sex()).get(name.lower(), []))
-            if name == self._leisure_clip():
-                stems = {ntpath.basename(gim).lower() for gim, _socket in files}
-                files += [pair for pair in sockets.outfit_clip_props(self._sex()).get(name.lower(), [])
-                          if ntpath.basename(pair[0]).lower() not in stems]
-            found = {"clip": name, "wand": True, "props": [], "prop_files": files}
-        added = [pair for pair in self._clip_files(name) if pair not in (found or {}).get("prop_files", [])]
+            files = list(sockets.triggers(sex).get(name.lower(), []))
+            props = own_idle_props(self.library, sex, name, [gim for gim, _socket in files])
+            found = {"clip": name, "wand": True, "props": props, "prop_files": files}
+        added = self._clip_files(name)
+        if name and name == self._leisure_clip():
+            added = self._outfit_props(sex, name, (found or {}).get("prop_files") or []) + added
+        added = [pair for pair in added if pair not in (found or {}).get("prop_files", [])]
         if added:
             found = dict(found or {"clip": name, "wand": True, "props": []})
             found["prop_files"] = list(found.get("prop_files") or []) + added
         return found
+
+    def _outfit_props(self, sex: str, name: str, files) -> list:
+        """A leisure clip's props that no file cues (Sockets.outfit_clip_props), without the models among files."""
+        from core.npk import accessory_sockets
+
+        stems = {ntpath.basename(gim).lower() for gim, _socket in files}
+        pairs = accessory_sockets.for_library(self.library).outfit_clip_props(sex).get(name.lower(), [])
+        return [pair for pair in pairs if ntpath.basename(pair[0]).lower() not in stems]
 
     def _held_clip(self, gim, name, period=None):
         """
@@ -277,7 +381,7 @@ class CharacterParts:
 
         if not name or name != self._leisure_clip():
             return None
-        held = accessory_sockets.for_library(self.library).held_props(self._sex()).get(str(gim).lower())
+        held = accessory_sockets.for_library(self.library).held_props(self._emote_sex()).get(str(gim).lower())
         if not held:
             return None
         shaped, turner, turning = held
@@ -302,8 +406,8 @@ class CharacterParts:
             pieces = {piece.lower() for piece in (self._transformed() or {}).get("pieces", ())}
             shown = [item for item in shown if str(item.get("path") or "").lower() not in pieces]
         if name:
-            props = getattr(self, "pose_props", {}).get((self._sex(), name), [])
-            shown += [dict(item, path=None) for item in not_brought(props, shown)]
+            props = getattr(self, "pose_props", {}).get(self._pose_key(name), [])
+            shown += [dict(item, path=None, pose_prop=True) for item in not_brought(props, shown)]
         return shown + self._nested_props(shown)
 
     def _nested_props(self, items) -> list:
@@ -318,10 +422,9 @@ class CharacterParts:
         found = []
         for item in items:
             attach = item.get("attach")
-            socketed = item.get("socket_bone") and item.get("socket_offset") is not None
-            if (not attach and not socketed) or (attach or {}).get("parent") is not None or item["name"] in hidden:
+            if not (attach or on_socket(item)) or (attach or {}).get("parent") is not None:
                 continue
-            if item.get("owl") or item.get("pet"):
+            if item["name"] in hidden or item.get("owl") or item.get("pet"):
                 continue
             key = ((attach or {}).get("gim") or item.get("path"), id(item["mesh"]))
             if key not in cache:
@@ -338,7 +441,7 @@ class CharacterParts:
     def _shown_pose(self):
         """The loaded clip of the chosen pose, or None (no pose, or still loading)."""
         name = self.pose_clip_name()
-        return getattr(self, "pose_clips", {}).get((self._sex(), name)) if name else None
+        return getattr(self, "pose_clips", {}).get(self._pose_key(name)) if name else None
 
     def _item_clip(self, item, clip):
         """
@@ -361,14 +464,15 @@ class CharacterParts:
 
             own = cache_of(self, "_prop_clips")
             name = attach.get("clip") or self.pose_clip_name()  # a pet plays its own idle whatever the pose
-            prop_key = (attach["gim"], name, self._sex())
+            prop_key = (attach["gim"], name, self._emote_sex())
             if prop_key not in own:
                 if item.get("owl"):
-                    own[prop_key] = owl_clip(self.library, attach["gim"], name, self._sex())
+                    own[prop_key] = owl_clip(self.library, attach["gim"], name, self._emote_sex())
                 elif item.get("pet"):
                     own[prop_key] = pet_clip(self.library, attach["gim"], name)
                 else:
-                    idle = getattr(self, "_effect_idles", {}).get(str(attach["gim"]).lower())
+                    idle = attach.get("rest_clip")
+                    idle = getattr(self, "_effect_idles", {}).get(str(attach["gim"]).lower(), idle)
                     own[prop_key] = (
                         prop_clip(self.library, attach["gim"], name)
                         or (prop_clip(self.library, attach["gim"], idle) if idle else None)
@@ -382,8 +486,35 @@ class CharacterParts:
             playing = clip
             if prop is not None and attach["bone"] in clip.bone_names:
                 playing = AttachedClip(clip, prop, attach["bone"], attach["offset"], attach["tag"])
+                if attach.get("parent") is None and not item.get("pet") and not attach.get("worn"):
+                    playing = self._held(playing, prop, attach, item.get("owl"))
             cache[key] = (item["mesh"], character, playing)  # held, so the ids stay unique
         return cache[key][2]
+
+    def _held(self, playing, prop, attach, owl=False):
+        """
+        A held prop's clip, moved along with the wearer's hands. The prop comes from the outfit, but the hands are the
+        wearer's and can be elsewhere than its clip expects: in body size II, or in an outfit of the other sex.
+        """
+        from core.mesh_converter.body_size import AdultClip, SizedClip
+        from core.npk.accessory_sockets import AttachedClip, HandHeldClip
+
+        character = playing.character
+        adjusted = isinstance(character, AdultClip)
+        made, height = (character.clip, character.height) if adjusted else (character, 1.0)
+        bone, moved = attach["bone"], getattr(made, "source", None) is not None
+        if moved:  # the prop is made for the emote's own body, or for the wearer's version of the emote
+            bone = attach.get("emote") or bone
+            made = made.source if owl or "emote" in attach else made.own
+        if made is None or not (moved or (adjusted and not owl)) or bone not in made.bone_names:
+            return playing
+        made = SizedClip(made, height)  # the height takes the prop along: only the rest moves it
+        try:
+            held = HandHeldClip(playing, AttachedClip(made, prop, bone, attach["offset"], attach["tag"]), height)
+        except Exception:  # pylint: disable=broad-except
+            get_logger().debug("Could not fit %s to the hands", attach.get("gim"), exc_info=True)
+            return playing
+        return held if held.hands else playing
 
     def _part_key(self, path, texture, sockets=()) -> str:
         """A loaded piece is the wearer's: socketed pieces hang on that sex's rig (shared brooches, ...)."""
@@ -404,10 +535,33 @@ class CharacterParts:
                 if complete:
                     return None
                 continue
-            for item in dress_wardrobe_items(cache[key], skin):
+            dressed = dress_wardrobe_items(cache[key], skin, self._sex(), self.library, self.skin.currentData(),
+                                           self._ghost())
+            dyes = getattr(self, "outfit_dyes", None)
+            dye_key = outfit_dye_key(self.library, path, texture) if dyes else ""
+            dye = dyes.get(dye_key) if dyes else None
+            if dye:  # baked away from the window (_bake_dyes): only what is ready is shown
+                dressed = dye_outfit_items(self.library, dressed, path, dye, wait=False, texture=texture)
+                baked = any(str(part.get("texture", "")).endswith("_dyed.png") for item in dressed
+                            for part in item.get("parts", ()))
+                if not baked:
+                    # a dye picked before these pieces had loaded: bake it now, once per dye
+                    from PySide6 import QtCore
+
+                    from core.npk import outfit_dye
+
+                    wanted = (dye_key, outfit_dye.dye_key(outfit_dye.clean(dye)))
+                    if wanted not in self.__dict__.setdefault("_dyes_asked", set()):
+                        self._dyes_asked.add(wanted)
+                        QtCore.QTimer.singleShot(0, self._dye_unbaked)
+            for item in dressed:
                 item.setdefault("path", path if not item.get("body_piece") else None)
                 items.append(item)
         return items
+
+    def _dye_unbaked(self):
+        """A worn outfit's dye isn't baked yet. The Creator bakes it (FaceMakeupDialog); the book's looks are baked
+        on their loading thread, so nothing is left for them."""
 
     def worn_for_offsets(self) -> list[str]:
         """The hairstyle (its own model, not a hat's trimmed copy) and outfit the game's accessory offsets key on."""
@@ -442,17 +596,17 @@ class CharacterParts:
 
     def _attachment_rows(self, name) -> list:
         """
-        [(attachment id, .sfx, rig socket)] the dress rows hang on the character in clip name
-        (face_makeup_data.attachment_effects): the worn pieces' own, and those the clip's own outfit gives it,
-        whatever is worn.
+        [(attachment id, .sfx, rig socket)] the dress rows hang on the character in clip name (attachment_effects):
+        the worn pieces' own, and those the clip's own outfit gives it, whatever is worn.
         """
         tables = getattr(self.library, "tables", None)
         if tables is None or not name:
             return []
-        sex = self._sex()
-        worn = [number for _path, _texture, entries in self.wardrobe_choices() for number in entries
-                if isinstance(number, int)]
-        found = attachment_effects(tables, worn, sex, name)
+        sex, entries = self._emote_sex(), [entry for choice in self.wardrobe_choices() for entry in choice[2]]
+        found = attachment_effects(tables, [entry for entry in entries if isinstance(entry, int)], self._sex(), name)
+        for entry in entries:
+            if isinstance(entry, tuple) and entry[0] == "emote":
+                found += attachment_effects(tables, entry[2], entry[1], name)
         lower = name.lower()
         entries = self.options.get("wardrobe", {}).get("items", {}).get(sex, {}).get("clothes", [])
         owner = next((entry for entry in entries if lower in (str(entry.get("idle") or "").lower(),
@@ -531,15 +685,16 @@ class CharacterParts:
 
     def _effect_props(self, name) -> list:
         """
-        (gim, socket) of the animated models in the effects clip name shows (cue and attachment effects): drawn as
-        props playing their own clip, not effect meshes frozen in their rest pose.
+        (gim, socket, node looks) of the animated models in the effects clip name shows: drawn as props playing their
+        own clip, each as its nodes draw it.
         """
-        from core.npk.sfx_effects import own_clips
+        from core.npk.sfx_effects import model_looks, own_clips, pose_clip
+        from core.npk.sfx_particles import copied_model
         from gui.widgets.face_makeup_data import animated_models
 
         if not name or "+" in name or self.library is None:
             return []
-        sex = self._sex()
+        sex = self._emote_sex()
         cache = cache_of(self, "_effect_props_cache", 33)
         key = (sex, name.lower(), tuple(self._attachment_rows(name)))
         if key not in cache:
@@ -552,48 +707,59 @@ class CharacterParts:
                 idles = cache_of(self, "_effect_idles")
                 for sfx, socket in sources:
                     for gim, clip in animated_models(self._read_bytes, sfx):
-                        if not clip:  # no clip named: it plays the pose's, when it has it
-                            if name.lower() not in own_clips(self._read_bytes, gim):
+                        if not clip:  # no clip named: it plays the pose's (or one named after it), when it has it
+                            clip = pose_clip(self._read_bytes, gim, name)
+                            if clip is None:
                                 continue
-                            clip = name
                         if clip.lower() != name.lower():
-                            if clip.lower() not in own_clips(self._read_bytes, gim):
+                            if clip.lower() not in own_clips(self._read_bytes, gim) or copied_model(
+                                    self._read_bytes, sfx, gim):
                                 continue
                             idles[gim.lower()] = clip  # a clip of its own (an insect's idle), whatever the pose
                             self._effect_paths()[gim.lower()] = (sfx, starts.get((sfx, socket), [0.0]))
-                        if (gim, socket) not in found:
-                            found.append((gim, socket))
+                        # with the looks of the nodes showing it (sfx_effects.model_looks): load_pose_props
+                        looks = model_looks(self._read_bytes, sfx).get(gim.lower(), ())
+                        same = next((i for i, entry in enumerate(found) if entry[:2] == (gim, socket)), None)
+                        if same is None:
+                            found.append((gim, socket, looks))
+                        else:
+                            found[same] = (gim, socket, found[same][2] + tuple(l for l in looks if l not in found[same][2]))
             except Exception:
                 get_logger().debug("Could not read the models of the effects of %s", name, exc_info=True)
             cache[key] = found
         return cache[key]
+
+    def _sides(self) -> dict:
+        """The face's pictures by side, or the one for both."""
+        return self.dressed.get("sides") or {None: self.preview_image}
+
+    def _dressed_face(self) -> list[dict]:
+        items, _eyes = dress_face_items(
+            self.library,
+            self.face_items[1],
+            self._sex(),
+            self.face.currentData().rsplit("\\", 1)[-1],
+            self.look(),
+            self._sides(),
+            self.dressed.get("eye"),
+            self.dressed.get("eyebrow"),
+        )
+        return items
 
     def _scene_items(self):
         """
         (pieces, clip, (face, hair and worn pieces)) of the loaded character as the 3D view shows it: its makeup,
         hair dye, pose, offsets and body size. The Favourite book's looks are put together by it too (look_scene).
         """
-        face = self.face.currentData().rsplit("\\", 1)[-1]
-        look = self.look()
-        sides = self.dressed.get("sides") or {None: self.preview_image}
-        items, _eyes = dress_face_items(
-            self.library,
-            self.face_items[1],
-            self._sex(),
-            face,
-            look,
-            sides,
-            self.dressed.get("eye"),
-            self.dressed.get("eyebrow"),
-        )
+        items = self._dressed_face()
         hair = self.worn_hair()
         hair_items = getattr(self, "hair_items", None)
         face_count = len(items)
         hair_list = []
         if hair is not None and hair_items is not None and hair_items[0] == self.hair_path():
-            hair_list = dress_hair_items(hair_items[1], hair, self.dressed.get("hair"))
+            hair_list = dress_hair_items(hair_items[1], hair, self._dyed_hair(), self.library, self._sex())
             items += hair_list
-        wardrobe = self._posed_wardrobe(self.wardrobe_items(sides, complete=False))
+        wardrobe = self._posed_wardrobe(self.wardrobe_items(self._sides(), complete=False))
         items += wardrobe
         groups = (items[:face_count], hair_list, wardrobe)
         items = apply_bind_offsets(self.library, items, self.worn_for_offsets())
@@ -606,9 +772,26 @@ class CharacterParts:
             if id(clip) not in clips:
                 clips[id(clip)] = (clip, deformer.posed(clip))
             clip = clips[id(clip)][1]
+            items = self._seamed(items, sized=False)
         else:
-            items = self._sized_items(items)
+            items = self._seamed(self._sized_items(items), sized=True)
         return items, clip, groups
+
+    def _seamed(self, items, sized):
+        """The face's neck stub fitted onto an outfit of the other catalogue (body_size.fit_neck_seam), cached."""
+        from core.mesh_converter import body_size
+
+        deformer = self._size_deformer()
+        if deformer is None or not deformer.plan.get("moves"):
+            return items
+        key = (tuple(id(item["mesh"]) for item in items), sized)
+        cache = self._size_cache
+        if cache.get("seam_key") != key:
+            seamed = body_size.fit_neck_seam(items, deformer, sized)
+            cache.update(seam_key=key, seam={id(a["mesh"]): b["mesh"] for a, b in zip(items, seamed)},
+                         seam_from=[item["mesh"] for item in items])  # keeps the ids its key uses alive
+        meshes = cache["seam"]
+        return [dict(item, mesh=meshes.get(id(item["mesh"]), item["mesh"])) for item in items]
 
     def _sync_objects(self, view, items, clip) -> list:
         """Show the pieces in a 3D view; returns its objects."""
@@ -624,6 +807,11 @@ class CharacterParts:
             playing = self._item_clip(item, clip)
             key = (id(item["mesh"]), item["name"], tuple(id(i) if i is not None else 0 for i in images), id(playing))
             obj = cache.get(key)
+            if obj is None:  # the same piece under another clip only takes on the clip
+                known = next((k for k in cache if k[:3] == key[:3] and k not in keep), None)
+                if known is not None and cache[known].play(playing):
+                    obj = cache[key] = cache.pop(known)
+                    view.show_again(obj)
             if obj is None:
                 obj = SceneObject(item["name"], item["mesh"])
                 # Props on sockets lie far from the hand until their clip places them: F frames the character
