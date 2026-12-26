@@ -11,6 +11,7 @@ import copy
 import struct
 
 import numpy as np
+from core.mesh_converter.rig_fit import vertex_moves
 
 SKIP_PREFIXES = ("bip001_prop",)  # weapon/prop sockets: not face bones
 
@@ -45,9 +46,8 @@ class ShapeBones(dict):
 
 def shape_by_name(shape: dict[int, np.ndarray], reference_mesh) -> dict[str, np.ndarray]:
     """
-    Bone name -> new bind matrix. The indices are the face mesh's bone numbers when the shape was made;
-    a few faces gained bones since (male_body_20 has 4 more, so its later numbers are off by 4), so when
-    the numbers don't fit, each entry goes to the nearby-numbered bone whose pose it matches.
+    Bone name -> new bind matrix. The indices are the face mesh's bone numbers when the shape was made; where they no
+    longer fit, an entry goes to the nearby bone whose pose it matches.
     """
     names = reference_mesh.bone_name
     binds = [np.asarray(m, float) for m in reference_mesh.bone_matrix]
@@ -83,10 +83,8 @@ def shape_by_name(shape: dict[int, np.ndarray], reference_mesh) -> dict[str, np.
 
 def _as_model_space(matrix: np.ndarray, bind: np.ndarray):
     """
-    Most entries are the bone's new pose in model space. Some are written as a change in the bone's own
-    space instead (a small move / scale, far from where the bone is: "upper" as the identity, the mouth
-    bones as "0.035 down, 0.72 wide"); those apply on top of the bind pose. Entries with absurd scales are
-    left out.
+    Most entries are the bone's new pose in model space; some are a small change in the bone's own space, applied on top
+    of the bind pose. Absurd scales are left out.
     """
     scales = np.linalg.norm(matrix[:3, :3], axis=1)
     if scales.max() > 4.0 or scales.min() < 0.2:
@@ -108,9 +106,8 @@ def reference_mesh(meshes):
 
 def mirror_normal_fix(mesh):
     """
-    Returns a copy of a face mesh whose broken normals are taken from the other half. Faces are symmetric, so a
-    normal that disagrees with its mirror twin's (mirrored), while the twin's fits the surface far better, is a
-    flaw in the game's data: female_body_04 has a few on one side of the nose bridge, which shade it dark.
+    A copy of a face mesh whose flawed normals are taken from the other half: those that fit the surface far worse than
+    their mirror twin's (female_body_04's nose bridge).
     """
     if not mesh.normal or len(mesh.normal) != len(mesh.position) or not mesh.face:
         return mesh
@@ -203,23 +200,10 @@ def apply_shape(mesh, bones: dict[str, np.ndarray]):
         changed = True
     if not changed:
         return mesh
-    vertex_count = len(mesh.position)
-    joints = np.full((vertex_count, 4), count, np.int64)
-    weights = np.zeros((vertex_count, 4))
-    for row, (b, w) in enumerate(zip(mesh.vertex_bone, mesh.vertex_weight)):
-        b, w = list(b)[:4], list(w)[:4]
-        joints[row, : len(b)] = b
-        weights[row, : len(w)] = w
-    joints = np.where((joints < 0) | (joints >= count), count, joints)
-    blend = np.einsum("vk,vkij->vij", weights, skin[joints])  # per-vertex 4×4
-    total = weights.sum(1)
-    blend[total <= 0] = np.eye(4)
-    blend[total > 0] /= total[total > 0, None, None]
-    positions = np.c_[np.asarray(mesh.position, float), np.ones(vertex_count)]
-    moved = np.einsum("vi,vij->vj", positions, blend)[:, :3]
+    blend, positions = vertex_moves(mesh, skin)
     shaped = copy.copy(mesh)
-    shaped.position = [tuple(p) for p in moved]
-    if mesh.normal and len(mesh.normal) == vertex_count:
+    shaped.position = positions
+    if mesh.normal and len(mesh.normal) == len(positions):
         normals = np.einsum("vi,vij->vj", np.asarray(mesh.normal, float), blend[:, :3, :3])
         normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-9)
         shaped.normal = [tuple(n) for n in normals]
@@ -240,9 +224,8 @@ EYE_BONES = ("e_lbone_000", "e_rbone_000")
 
 def apply_shape_to_eyes(mesh, bones: dict[str, np.ndarray]):
     """
-    Eye meshes (<sex>_eye_l / _eye_r / _eye_jyq) follow the shape rigidly: each eye moves and turns with
-    its side's eye bone (e_lbone_000 / e_rbone_000, the bone the face's pupil sockets hang on), sized evenly
-    instead of being stretched with the eyelid bones it is also weighted to.
+    Eye meshes follow the shape rigidly: each moves and turns with its side's eye bone (e_lbone_000 / e_rbone_000),
+    sized evenly instead of stretched with the eyelid bones it is also weighted to.
     """
     if not mesh.bone_name or not mesh.bone_matrix or not mesh.position:
         return mesh
