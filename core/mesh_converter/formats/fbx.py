@@ -1,25 +1,16 @@
 """
-FBX Format Converter
-
-A self-contained binary FBX 7.4 writer (no Autodesk SDK needed): meshes with normals and UVs, materials with their
-textures, the skeleton as LimbNode models, a skin deformer per mesh (one cluster per bone it uses) and a bind pose.
+A binary FBX 7.4 writer (no Autodesk SDK): meshes, materials with textures, the skeleton as LimbNodes, a skin deformer
+per mesh and a bind pose.
 
 From NeoXtractor's main branch (commit cbb4d02, the FBX export by jaylac23), modified in 2026: see NOTICE.md. This
-version writes this branch's MeshData and several pieces at once (one model and material per part, each with its
-texture), all skinned to one skeleton.
+version writes several pieces at once (one model and material per part), skinned to one skeleton.
 
-Coordinates match the viewers and the GLB export: NeoX meshes are left-handed, so X is mirrored and the triangle
-winding reversed for a right-handed, Y-up scene. HPMA units are about 10 cm (a woman is some 17 units tall), so the
-file is scaled by 0.1 to metres. UV V is flipped (FBX's origin is bottom-left).
+NeoX meshes are left-handed: X is mirrored and the winding reversed, as in the GLB export; HPMA units are about 10 cm,
+so the file is scaled by 0.1 to metres; V is flipped.
 
-HPMA skeletons are stored flat (most biped bones hang straight off "upper" or "lower"), so the export
-rebuilds the biped chains and numbered cloth / hair chains: posing an arm then carries the hand, and Blender
-draws each bone towards its child. Every bone at the end of a chain gets a non-deforming "_end" bone, as
-Blender's own exporter adds, so it is drawn with a length and direction too (Blender's "Ignore Leaf Bones"
-import option drops them again). The bind pose and skin weights are unchanged.
-
-A clip (neox_anim.Clip, sampled by model_export) becomes the file's take, every frame keyed. Where it squashes a
-bone unevenly, a "<bone>_scale" child carries the squash and the skin, so the rebuilt chains do not shear.
+HPMA skeletons are stored flat, so the biped, cloth and hair chains are rebuilt: posing an arm carries the hand. Bones
+at a chain's end get a non-deforming "_end" bone, as Blender's exporter adds. A clip (neox_anim.Clip) becomes the
+file's take, every frame keyed; see _scale_twins for bones it squashes.
 """
 
 from __future__ import annotations
@@ -317,11 +308,10 @@ def _skeleton(mesh: MeshData):
 
 
 def _leaf_ends(names: list[str], binds: list, parents: list[int], game_parents: list[int]):
-    """The skeleton plus an "_end" bone past each bone with no children, so viewers can draw it.
-
-    At the end of a chain (its parent has no other child) the end carries on from the parent as far again; any
-    other bone points along its own -X (the way HPMA bones point down their chains) for 2% of the skeleton's
-    height."""
+    """
+    The skeleton plus an "_end" bone past each childless bone, so viewers can draw it: as far on as its parent at the
+    end of a chain, else along its own -X (as HPMA bones point) for 2% of the skeleton's height.
+    """
     count = len(names)
     heights = [bind[1, 3] for bind in binds]
     short = 0.02 * (max(heights) - min(heights) or 1.0)
@@ -463,10 +453,8 @@ def _sample(binds: list, game_parents: list[int], animation: dict):
 
 def _scale_twins(names: list[str], binds: list, parents: list[int], sampled):
     """
-    A clip that squashes a bone unevenly (HPMA idles squash the neck, the clavicles...) would shear that bone's
-    children, which translation / rotation / scale keys cannot hold. Such a bone keeps its place in the chain without
-    the squash, and a "<bone>_scale" child at the same spot carries the squash and the bone's skin, so the chain and
-    the deformation both stay exact. Returns (names, binds, parents, sampled, the bone carrying each bone's skin).
+    A bone squashed unevenly would shear its children, which FBX keys can't hold: a "<bone>_scale" child carries the
+    squash and the skin instead. Returns (names, binds, parents, sampled, the bone carrying each bone's skin).
     """
     worlds, rate, take = sampled
     chain, skin = list(worlds), list(range(len(names)))
@@ -547,10 +535,8 @@ def convert_scene(
     mesh: MeshData, materials: list[dict] | None = None, flip_uv: bool = True, animation: dict | None = None
 ) -> bytes:
     """
-    A mesh as FBX 7.4 binary: one model per sub-mesh (mesh.mesh), all skinned to the mesh's skeleton.
-    materials: one per sub-mesh, as model_export.merge lists them: part_name (the model's name), name (the
-    material's), texture (path relative to the FBX), texture_path (absolute) and alpha ("OPAQUE", "MASK", "BLEND").
-    animation: a baked clip for the skeleton (see _add_animation), written as the file's take.
+    A mesh as FBX 7.4 binary: one model per sub-mesh, skinned to the mesh's skeleton. materials: one per sub-mesh, as
+    model_export.merge lists them. animation: a baked clip (see _add_animation), written as the file's take.
     """
     positions = np.asarray(mesh.position, dtype=np.float64).reshape(-1, 3) * [-_SCALE, _SCALE, _SCALE]
     vertex_count = len(positions)

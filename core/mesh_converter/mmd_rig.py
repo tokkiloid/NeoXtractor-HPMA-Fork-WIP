@@ -389,9 +389,8 @@ def build(bones, translated_names):
 
 def merge_twin_helpers(mesh):
     """
-    Weights of the game's helper bones that double a real limb bone (bone_l_upperarm next to bip001_l_upperarm:
-    the shoulder pad of some coats) moved onto that limb bone, so the piece turns with the arm in MMD instead of
-    staying behind (nothing drives the helper there). Returns `mesh` itself when there is nothing to merge.
+    Weights of helper bones that double a limb bone (bone_l_upperarm beside bip001_l_upperarm) moved onto the limb
+    bone, so the piece turns with the arm in MMD (nothing drives the helper there). Returns `mesh` when none are.
     """
     names = [str(n).lower() for n in (mesh.bone_name or [])]
     position = {n: i for i, n in enumerate(names)}
@@ -433,10 +432,8 @@ SHOULDER_BELOW_NECK = 0.009
 
 def raise_shoulders(model, report=None) -> float:
     """
-    Lift 肩 and 腕 to where MMD rigs usually have them. The game's clavicle / upper-arm pivots sit lower (腕 about
-    5.5 % of the height below the neck instead of 3.7 %), so raising an arm in MMD folds the shoulder and drags the
-    sleeve. Both sides get the same lift; bones are never lowered. Only the bone positions move (not the mesh or
-    the weights). Returns the upper-arm lift applied.
+    Lift 肩 and 腕 to where MMD rigs usually have them (the game's sit lower, so raising an arm folds the shoulder).
+    Both sides get the same lift; bones are never lowered; mesh and weights stay. Returns the lift applied.
     """
     from pymeshio import common
 
@@ -470,9 +467,8 @@ def raise_shoulders(model, report=None) -> float:
 
 def place_semi_standard(model) -> None:
     """
-    Put the semi-standard bones where MMD rigs have them, once the shoulders are raised: 肩P at 肩, 肩C at 腕, the
-    twists along their bones (turning about the bone), 手先 and ダミー at the hand. The arms, hands and fingers get
-    local axes (x along the bone, z to the back), and the skin between the joints is shared out among the twists.
+    Put the semi-standard bones where MMD rigs have them, once the shoulders are raised: 肩P at 肩, 肩C at 腕, the twists
+    along their bones, 手先 and ダミー at the hand. Arms and fingers get local axes (x along the bone, z back).
     """
     import numpy as np
     from pymeshio import common, pmx
@@ -555,9 +551,8 @@ def place_semi_standard(model) -> None:
 
 def _share_twist_weights(model, index, at) -> None:
     """
-    The skin of each upper arm and forearm moves onto its twist bones by where it sits along the bone: the bone's own
-    up to 12 %, then blending through the three helpers (32, 52, 72 %) to the whole twist at 92 %. Skin also weighted
-    to the body (shoulder, chest) is left as it is, so the armpits keep their shape.
+    The skin of each upper arm and forearm moves onto its twist bones by its place along the bone: the bone's own up
+    to 12 %, blending to the whole twist at 92 %. Skin also weighted to the body stays, so armpits keep their shape.
     """
     import numpy as np
     from pymeshio import pmx
@@ -655,11 +650,8 @@ def hips_to_center(names: list[str], keys: list) -> tuple[list[str], list]:
 
 def remove_unused(model) -> int:
     """
-    Drop the game's bones that move nothing in this export (no vertex weight on them or anything below them): the
-    cape, scarf, sleeve, hair and prop bones of pieces that aren't included, so each export carries only the bones
-    its own pieces use. MMD skips motion keys for bones a model doesn't have, so motions still load. MMD-named bones
-    (センター, the IK and FK legs that drive the D bones, the eyes) and every ancestor of a kept bone stay.
-    Vertex weights, parents, tails, IK, grants and display frames are renumbered. Returns how many were removed.
+    Drop the bones that move nothing in this export; MMD-named bones and ancestors of kept ones stay. Everything that
+    numbers bones is renumbered. Returns how many were removed.
     """
     from pymeshio import common, pmx
 
@@ -739,11 +731,8 @@ def remove_unused(model) -> int:
 
 def link_tails(bones, only=None) -> None:
     """
-    Give every visible bone whose tail is still a zero-length offset a tail:
-    the one child that continues its chain (人指１ -> 人指２, l_hair01_01 -> l_hair01_02), else a short offset
-    continuing the bone's own direction (fingertips, 手首 like a 手先, hair and cloth tips). 頭 points up,
-    目 forward, 下半身 down between the legs, 足首D at 足先EX. With `only` (a set of names), the other bones
-    keep their zero-length tail.
+    Give every visible bone with a zero-length tail one: the child that continues its chain, else a short offset in
+    the bone's own direction. 頭 points up, 目 forward, 下半身 down, 足首D at 足先EX. only: a set of names to do.
     """
     import re
     from pymeshio import common, pmx

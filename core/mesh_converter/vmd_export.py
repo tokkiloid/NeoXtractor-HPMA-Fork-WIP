@@ -196,9 +196,8 @@ def write_vmd(path, model_name: str, bone_names: list[str], keys, ik_off=()) -> 
 
 def write_pmx_vmd(item: dict, folder, translate=None, only: str = "") -> tuple[Path | None, Path | None]:
     """
-    <folder>/<name>.pmx (+ <name>_textures) and <name>.vmd for one animated item, placed at the origin. translate:
-    MMD bone names and setup (by default the PMX options decide; off for models that aren't people, like pets).
-    only: "pmx" or "vmd" writes just that one (the other is None), the same as when both are written.
+    <folder>/<name>.pmx (+ <name>_textures) and <name>.vmd for one animated item, at the origin. translate: MMD bone
+    names and setup (default: the PMX options; off for animals). only: "pmx" or "vmd" writes just that one.
     """
     translate = bone_names.enabled() if translate is None else translate
     clip = item.get("animation")

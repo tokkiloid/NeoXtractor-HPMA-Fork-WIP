@@ -1,8 +1,7 @@
 """
-ray-mmd's shared material code (Materials/material_common_2.0.fxsub of ray-mmd, MIT licence, LICENSE below),
-written beside the ray materials NeoXtractor exports, with hooks the materials fill in: NEOX_ALBEDO (NeoxAlbedo:
-the colour, e.g. a lens's moving pattern) and NEOX_EMISSIVE (NeoxEmissive: added light, e.g. an outfit's flow
-light). Worked out in the shader with ray's clock, as ray material mods do; nothing else of ray's is changed.
+ray-mmd's shared material code (material_common_2.0.fxsub, MIT licence, LICENSE below), written beside the ray
+materials we export, with two hooks they fill in: NEOX_ALBEDO (the colour) and NEOX_EMISSIVE (added light). Nothing
+else of ray's is changed.
 """
 
 # pylint: disable=line-too-long  # ray's own code, as it is

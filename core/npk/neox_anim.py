@@ -69,17 +69,15 @@ class Skeleton:
         self.scales = values[:, 7:10].astype(np.float64)
 
 
-class _Bits:
-    """Big-endian bit stream, as ACL packs its samples."""
-
-    def __init__(self, data: bytes, start: int):
-        self.data, self.start = data, start
-
-    def read(self, bit_offset: int, bits: int) -> int:
-        byte, shift = self.start + bit_offset // 8, bit_offset % 8
-        span = (shift + bits + 7) // 8
-        value = int.from_bytes(self.data[byte : byte + span], "big")
-        return (value >> (span * 8 - shift - bits)) & ((1 << bits) - 1)
+def _read_bits(data: bytes, start: int, places: np.ndarray, bits: np.ndarray) -> np.ndarray:
+    """The numbers of so many bits (at most 32) at these bit places of a big-endian stream, as ACL packs its samples."""
+    stream = np.frombuffer(data, np.uint8, min(len(data) - start, int(places.max()) // 8 + 8), start)
+    stream = np.concatenate([stream, np.zeros(8, np.uint8)])
+    first = places // 8
+    words = np.zeros(places.shape, np.uint64)
+    for byte in range(5):  # 7 bits before it and 32 of its own are at most 5 bytes
+        words = (words << np.uint64(8)) | stream[first + byte]
+    return ((words >> (40 - places % 8 - bits).astype(np.uint64)) & ((1 << bits) - 1).astype(np.uint64)).astype(np.int64)
 
 
 class Animation:
@@ -207,39 +205,29 @@ class Animation:
                 "<5I", data, base + seg_off + 20 * segment
             )
             formats = data[base + formats_off : base + formats_off + len(animated)]
-            stream = _Bits(data, base + track_off)
-            has_segment_ranges = range_off != 0xFFFFFFFF
-            ranges = base + range_off if has_segment_ranges else 0
-            for frame in range(count):
-                bit_pos = frame * pose_bits
-                range_pos = ranges
-                for slot, i in enumerate(animated):
-                    num_bits = BIT_RATE_BITS[formats[slot]]
-                    segment_range = has_segment_ranges and reduced(seg_rr, i)
-                    if num_bits == 0:  # constant within the segment: 3 x u16 in the range data
-                        raw = struct.unpack_from("<3H", data, range_pos) if segment_range else (0, 0, 0)
-                        value = np.array(raw) / 65535.0
-                    elif num_bits == 32:  # raw floats, no range reduction
-                        value = np.array(
-                            [
-                                struct.unpack(">f", stream.read(bit_pos + 32 * c, 32).to_bytes(4, "big"))[0]
-                                for c in range(3)
-                            ]
-                        )
-                        bit_pos += 96
-                    else:
-                        scale = (1 << num_bits) - 1
-                        value = np.array([stream.read(bit_pos + num_bits * c, num_bits) for c in range(3)]) / scale
-                        bit_pos += 3 * num_bits
-                        if segment_range:
-                            seg_min = np.frombuffer(data, np.uint8, 3, range_pos) / 255.0
-                            seg_extent = np.frombuffer(data, np.uint8, 3, range_pos + 3) / 255.0
-                            value = value * seg_extent + seg_min
-                    if num_bits != 32 and i in clip_min:
-                        value = value * clip_extent[i] + clip_min[i]
-                    if segment_range:
-                        range_pos += 6
-                    values[sample + frame, i] = value
+            if not animated:
+                sample += count
+                continue
+            # Every frame of a segment holds the same tracks in the same widths: all read at once, (frames, tracks, 3)
+            bits = np.array([BIT_RATE_BITS[one] for one in formats], np.int64)
+            starts = np.concatenate([[0], np.cumsum(3 * bits)[:-1]])
+            places = np.arange(count)[:, None, None] * pose_bits + starts[:, None] + bits[:, None] * np.arange(3)
+            raw = _read_bits(data, base + track_off, places, bits[:, None])
+            value = raw / np.maximum((1 << bits) - 1, 1)[:, None]
+            whole = bits == 32  # raw floats, no range reduction
+            value[:, whole] = raw[:, whole].astype(np.uint32).view(np.float32)
+            if range_off != 0xFFFFFFFF:
+                ranged = [slot for slot, i in enumerate(animated) if reduced(seg_rr, i)]
+                table = np.frombuffer(data, np.uint8, 6 * len(ranged), base + range_off).reshape(-1, 6)
+                for slot, row in zip(ranged, table):
+                    if bits[slot] == 0:  # constant within the segment: 3 x u16 in the range data
+                        value[:, slot] = row.copy().view("<u2") / 65535.0
+                    elif not whole[slot]:
+                        value[:, slot] = value[:, slot] * (row[3:] / 255.0) + row[:3] / 255.0
+            for slot, i in enumerate(animated):
+                if not whole[slot] and i in clip_min:
+                    value[:, slot] = value[:, slot] * clip_extent[i] + clip_min[i]
+            values[sample : sample + count, animated] = value
             sample += count
 
         self.positions = values[:, 1::channels, :]
@@ -368,12 +356,7 @@ class SequenceClip:
 
 
 class HeldClip:
-    """
-    A clip standing still at its last frame that shows every bone (Knight of the Bus's sign as its victory animation
-    leaves it, before shrinking it to nothing from frame 256 of 290). With turn, it also turns as that one-bone clip's
-    bone turns while shown (the arrows of the leisure idle's effect), its root moved onto that bone's upright axis;
-    period: the character clip's length, the turn starting over with it.
-    """
+    """A clip that stands still at its last frame where every bone is visible."""
 
     def __init__(self, clip, turn=None, period: float | None = None):
         self.clip, self.name, self.loop, self.skeleton = clip, clip.name, True, clip.skeleton
@@ -498,6 +481,19 @@ class Clip:
         matrices[:, :3, 3] = position
         return matrices
 
+    def _levels(self, count: int) -> list:
+        """The bones in groups that can be placed at once: [(bones, their parents, None for the roots')]."""
+        kept = getattr(self, "_levels_of", None)
+        if kept is None or kept[0] != count:
+            depth = []
+            for parent in self.parents[:count]:
+                depth.append(depth[parent] + 1 if parent >= 0 else 0)
+            depth, parents = np.array(depth, int), np.array(self.parents[:count], int)
+            groups = [np.flatnonzero(depth == level) for level in range(int(depth.max(initial=-1)) + 1)]
+            kept = self._levels_of = (count, [(group, parents[group] if level else None)
+                                              for level, group in enumerate(groups)])
+        return kept[1]
+
     def world_matrices(self, time: float, root=None) -> np.ndarray:
         """
         Column-vector model-space matrices of every skeleton bone (optionally under a placement). The last result
@@ -509,8 +505,8 @@ class Clip:
         local = self.local_matrices(time)
         world = np.empty_like(local)
         base = np.eye(4) if root is None else np.asarray(root, float)
-        for index, parent in enumerate(self.parents[: len(local)]):
-            world[index] = (world[parent] if parent >= 0 else base) @ local[index]
+        for bones, parents in self._levels(len(local)):
+            world[bones] = (world[parents] if parents is not None else base) @ local[bones]
         if root is None:
             self._last_world = (time, world)
         return world

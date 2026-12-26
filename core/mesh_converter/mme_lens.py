@@ -1,10 +1,7 @@
 """
 A ray-mmd material that moves a lens's pattern over an eye in MikuMikuDance, as the 3D view does
-(cartoon_render.PIXEL_SHADER's lens layers): the iris without its pattern, then each pattern layer where it is at
-MME's clock (TIME), with ray's lighting. Our own shader code, written for MME's fx_2_0 effects (shader model 3).
-
-The material goes on the eye materials only (ray's MaterialMap tab), so a model keeps whatever material it has
-elsewhere.
+(cartoon_render.PIXEL_SHADER's lens layers), at MME's clock and with ray's lighting. Our own shader code. It goes on
+the eye materials only (ray's MaterialMap tab).
 """
 
 from __future__ import annotations
@@ -221,9 +218,8 @@ float3 NeoxAlbedo(float3 albedo, float2 coord)
 
 def ray_material(layers, iris: str, pattern: str, ring: str) -> str:
     """
-    The ray material of a moving lens: its colour the iris without its pattern (iris, beside it), the pattern's
-    layers put over it in the shader. layers: MakeupLibrary.lens_layers's (motion, place, colour or None) for each
-    of four; iris, pattern, ring: the pictures' file names, beside the material (ring "" for none).
+    The ray material of a moving lens: the iris without its pattern, the pattern's layers put over it in the shader.
+    layers: MakeupLibrary.lens_layers's; iris, pattern, ring: file names beside the material (ring "": none).
     """
     title = (
         "// Moving lens for ray-mmd, made by NeoXtractor. Keep this folder together (it has its own copy of ray's\n"

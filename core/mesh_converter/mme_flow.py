@@ -1,10 +1,7 @@
 """
-The moving light some outfits carry (the game's flow light: a pattern scrolled over the cloth and bent by a noise
-picture), and their still glow pictures, for MikuMikuDance as ray-mmd materials: ray's plain material with the
-same moving light added to the cloth's colour, as the 3D view does it (cartoon_render.PIXEL_SHADER's flow light and
-glow). Our own shader code, written for MME's fx_2_0 effects.
-
-They go on the outfit's own materials only, so the rest of the model keeps whatever material it has.
+The moving light some outfits carry (the game's flow light) and their still glow pictures, for MikuMikuDance as
+ray-mmd materials: ray's plain material with that light added to the colour, as cartoon_render.PIXEL_SHADER does it.
+Our own shader code. They go on the outfit's own materials only.
 """
 
 from __future__ import annotations
@@ -59,10 +56,8 @@ float3 OutfitLight(float2 uv)
 }
 """
 
-# The ray material's part: the outfit's light added to its colour (NeoXtractor's hook in its copy of ray's shared
-# code), as ray material mods add theirs, so the rest is ray's plain material_2.0 look. Not ray's emissive light:
-# any of it turns a pixel to ray's emissive shading, which drops the cloth's own lighting. Dimmed to full strength at
-# most, keeping its colour (clipping each channel would turn a strong blue glow white): the game's reach 100.
+# The ray material's part: the outfit's light added to its colour through our hook, as ray's emissive light would drop
+# the cloth's own lighting. Dimmed to full strength at most, keeping its colour.
 RAY_LIGHT = """#define NEOX_ALBEDO
 %(light)s
 float3 NeoxAlbedo(float3 albedo, float2 coord)
@@ -106,9 +101,8 @@ def light_code(values: dict, pattern: str, noise: str, glow: str) -> str:
 
 def flow_ray_material(material: str, values: dict, pattern: str, noise: str, glow: str) -> str:
     """
-    The ray-mmd material's text: ray's plain material (material_2.0's settings) with the model's own texture as its
-    colour and the outfit's light added to it, worked out in the shader. Its pictures and ray_common's file sit
-    beside it.
+    The ray-mmd material's text: ray's plain material with the model's own texture and the outfit's light added to it.
+    Its pictures and ray_common's file sit beside it.
     """
     from core.mesh_converter.mme_lens import ray_text
 

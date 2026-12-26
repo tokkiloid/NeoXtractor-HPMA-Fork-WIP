@@ -46,10 +46,9 @@ def _bone_usage(mesh) -> dict[int, float]:
 
 def merge(items: list[dict], separate_skeletons: bool = False):
     """
-    Merge items into one MeshData (NeoX space) and a material list with one entry per
-    merged sub-mesh. Bones are unified by name (character parts share one skeleton), or
-    kept per item with separate_skeletons (placed objects that animate on their own).
-    Several roots get a shared "root" bone. merged.joint_keys holds (item index or None, bone name).
+    Merge items into one MeshData (NeoX space) and a material list, one per merged sub-mesh. Bones are unified by
+    name, or kept per item with separate_skeletons. Several roots get a shared "root" bone. merged.joint_keys holds
+    (item index or None, bone name).
     """
     bones: dict[tuple, list] = {}  # (group, name) -> [row-vector world matrix, parent key]
     order: list[tuple] = []
@@ -200,6 +199,26 @@ def _texture_names(materials) -> dict[int, str]:
         used.add(name.lower())
         names[id(image)] = name
     return names
+
+
+def _texture_writer(target: Path, materials):
+    """
+    texture_of(material) -> its picture's path from the model's folder, or None; the picture is saved as PNG in
+    <stem>_textures the first time.
+    """
+    names, folder, written = _texture_names(materials), target.parent / f"{target.stem}_textures", {}
+
+    def texture_of(material) -> str | None:
+        image = material.get("image")
+        if image is None:
+            return None
+        if id(image) not in written:
+            folder.mkdir(exist_ok=True)
+            image.save(folder / f"{names[id(image)]}.png")
+            written[id(image)] = f"{folder.name}/{names[id(image)]}.png"
+        return written[id(image)]
+
+    return texture_of
 
 
 def _trs(matrix):
@@ -421,9 +440,8 @@ def write_glb(items: list[dict], target, animations: bool = True) -> Path:
 
 def write_pmx(items: list[dict], target, bone_names: list[str] | None = None, translate_bones=None) -> Path:
     """
-    PMX through the app's converter, with materials named per part and PNG textures beside it.
-    bone_names optionally renames the merged bones (e.g. to fit a VMD's 15-byte names). translate_bones: MMD names
-    and bone setup on or off (by default the PMX options decide).
+    PMX through the app's converter, with materials named per part and PNG textures beside it. bone_names renames
+    merged bones; translate_bones: MMD names and bone setup on or off (default: the PMX options).
     """
     from core.mesh_converter.formats import pmx as pmx_format
 
@@ -433,19 +451,11 @@ def write_pmx(items: list[dict], target, bone_names: list[str] | None = None, tr
         mesh.bone_name = list(bone_names)
     target = Path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
-    names = _texture_names(materials)
-    folder = target.parent / f"{target.stem}_textures"
-    written = {}
+    texture_of = _texture_writer(target, materials)
     pmx_materials = []
     for material in materials:
-        image = material.get("image")
-        texture = None
-        if image is not None:
-            if id(image) not in written:
-                folder.mkdir(exist_ok=True)
-                image.save(folder / f"{names[id(image)]}.png")
-                written[id(image)] = f"{folder.name}\\{names[id(image)]}.png"
-            texture = written[id(image)]
+        texture = texture_of(material)
+        texture = texture.replace("/", "\\") if texture else None
         # Named like the object in NeoXtractor; the game's material name goes in the English name
         pmx_materials.append({"name": material["part_name"], "english_name": material["name"], "texture": texture})
     target.write_bytes(pmx_format.convert(mesh, materials=pmx_materials, translate_bones=translate_bones))
@@ -479,9 +489,8 @@ def _baked_clips(items: list[dict], mesh) -> dict | None:
 
 def write_fbx(items: list[dict], target, animations: bool = True) -> Path:
     """
-    Binary FBX: one model and material per part, all skinned to the shared skeleton in its bind pose, PNG textures
-    in <stem>_textures. NeoX mirrored on X as in the GLB, scaled to metres (see formats/fbx.py). Items carrying an
-    'animation' (neox_anim.Clip) add it as the file's take, every frame keyed.
+    Binary FBX: one model and material per part, skinned to the shared skeleton, PNG textures in <stem>_textures (see
+    formats/fbx.py). Items carrying an 'animation' (neox_anim.Clip) add it as the file's take.
     """
     from core.mesh_converter.formats import fbx as fbx_format
 
@@ -490,19 +499,10 @@ def write_fbx(items: list[dict], target, animations: bool = True) -> Path:
     mesh, materials = merge(items, separate_skeletons=len(clips) > 1)
     target = Path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
-    names = _texture_names(materials)
-    folder = target.parent / f"{target.stem}_textures"
-    written = {}
+    texture_of = _texture_writer(target, materials)
     fbx_materials = []
     for material in materials:
-        image = material.get("image")
-        texture = None
-        if image is not None:
-            if id(image) not in written:
-                folder.mkdir(exist_ok=True)
-                image.save(folder / f"{names[id(image)]}.png")
-                written[id(image)] = f"{folder.name}/{names[id(image)]}.png"
-            texture = written[id(image)]
+        texture = texture_of(material)
         fbx_materials.append(
             {
                 "part_name": material["part_name"],
@@ -525,8 +525,7 @@ def write_obj(items: list[dict], target) -> Path:
     mesh, materials = merge(items)
     target = Path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
-    names = _texture_names(materials)
-    folder = target.parent / f"{target.stem}_textures"
+    texture_of = _texture_writer(target, materials)
     positions = np.asarray(mesh.position, float) @ MIRROR.T
     normals = np.asarray(mesh.normal, float) @ MIRROR.T
     uvs = np.asarray(mesh.uv, float)
@@ -535,7 +534,7 @@ def write_obj(items: list[dict], target) -> Path:
     lines += [f"v {x:.6f} {y:.6f} {z:.6f}" for x, y, z in positions]
     lines += [f"vt {u:.6f} {1.0 - v:.6f}" for u, v in uvs]  # OBJ's V runs bottom-up
     lines += [f"vn {x:.6f} {y:.6f} {z:.6f}" for x, y, z in normals]
-    mtl, written, used = [f"# {target.stem}"], {}, set()
+    mtl, used = [f"# {target.stem}"], set()
     start = 0
     for material, (_vertices, count, _a, _b) in zip(materials, mesh.mesh):
         name = _safe_name(material["part_name"])
@@ -546,15 +545,11 @@ def write_obj(items: list[dict], target) -> Path:
         lines += [f"f {a}/{a}/{a} {b}/{b}/{b} {c}/{c}/{c}" for a, b, c in faces[start : start + count]]
         start += count
         mtl += [f"newmtl {name}", "Ka 1 1 1", "Kd 1 1 1", "Ks 0 0 0", "Ns 50", "illum 1"]
-        image = material.get("image")
-        if image is not None:
-            if id(image) not in written:
-                folder.mkdir(exist_ok=True)
-                image.save(folder / f"{names[id(image)]}.png")
-                written[id(image)] = f"{folder.name}/{names[id(image)]}.png"
-            mtl.append(f"map_Kd {written[id(image)]}")
+        texture = texture_of(material)
+        if texture:
+            mtl.append(f"map_Kd {texture}")
             if material.get("alpha") in ("BLEND", "MASK"):
-                mtl.append(f"map_d {written[id(image)]}")
+                mtl.append(f"map_d {texture}")
     (target.parent / f"{target.stem}.mtl").write_text("\n".join(mtl) + "\n", encoding="utf-8")
     target.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return target

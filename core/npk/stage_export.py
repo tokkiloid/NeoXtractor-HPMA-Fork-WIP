@@ -13,6 +13,7 @@ from pathlib import Path
 import numpy as np
 
 from core.npk.asset_paths import RESOURCE_FOLDER, manifest_lines, murmur3_32, normalize_path
+from core.npk import game_pack
 from core.npk.cartoon_shading import read_shading
 from core.npk.npk_file import NPKFile
 from core.npk.npkhash_v1 import mesh_hash
@@ -70,8 +71,23 @@ def clean_asset_path(path: str) -> str:
     return path
 
 
+def path_variants(path: str) -> list[str]:
+    """
+    The path, then what it may be shipped as: materials often name a source image, the game has a converted one. A .tga
+    is looked for as .dds first, as an unshipped name can share its hash with another file.
+    """
+    stem, _, extension = path.rpartition('.')
+    if extension not in ('tga', 'png', 'jpg', 'jpeg', 'bmp', 'dds'):
+        return [path]
+    others = [f'{stem}.{other}' for other in ('dds', 'tga', 'png', 'ktx', 'pvr', 'astc') if other != extension]
+    return [others[0], path, *others[1:]] if extension == 'tga' else [path, *others]
+
+
 class PackIndex:
-    """Find entries by resource path across every NPK under a game's res folders."""
+    """Find entries by resource path across every NPK under a game's res folders (or in a pack made from them)."""
+
+    def __new__(cls, game, *_args, **_kwargs):
+        return super().__new__(PackedIndex if game_pack.is_pack(game) else cls)
 
     def __init__(self, game: Path, options, log=None):
         self.layers = game_layers(game)
@@ -127,14 +143,7 @@ class PackIndex:
 
     def locate(self, path: str):
         path = clean_asset_path(path)
-        variants = [path]
-        stem, _, extension = path.rpartition('.')
-        if extension in ('tga', 'png', 'jpg', 'jpeg', 'bmp', 'dds'):
-            # Materials often name a source image; the game ships a converted one
-            variants += [
-                f'{stem}.{other}' for other in ('dds', 'tga', 'png', 'ktx', 'pvr', 'astc') if other != extension
-            ]
-        for variant in variants:
+        for variant in path_variants(path):
             for npk_path, relative in self._candidates(variant):
                 npk, signatures = self._pack(npk_path)
                 for signature in (murmur3_32(relative), murmur3_32(variant), mesh_hash(variant)):
@@ -170,6 +179,40 @@ class PackIndex:
             return 0
         npk, _signatures = self._pack(found[0])
         return int(getattr(npk.indices[found[1]], 'file_original_length', 0) or 0)
+
+    def kept(self, _name: str, _stand_ins=()):
+        """A list finished beforehand: only a pack has them."""
+        return None
+
+
+class PackedIndex(PackIndex):
+    def __init__(self, game, options=None, log=None):  # pylint: disable=super-init-not-called
+        self.layers = [Path(game)]
+        self.options = options
+        self.log = log or (lambda message: None)
+        self.packs, self.dlc_mounts = {}, []
+        self.files = game_pack.files_of(game)
+
+    def manifest(self) -> list[str]:
+        return [path for path in self.files.paths if not path.startswith(game_pack.ROOT)]
+
+    def locate(self, path: str):
+        for variant in path_variants(clean_asset_path(path)):
+            number = self.files.numbers.get(variant)
+            if number is not None:
+                return self.files.folder, number, variant
+        return None
+
+    def read(self, path: str) -> tuple[bytes, str] | None:
+        found = self.locate(path)
+        return None if found is None else (self.files.data(found[1]), found[2])
+
+    def scene_size(self, path: str) -> int:
+        found = self.locate(path)
+        return int(self.files.places[found[1]][3]) if found else 0
+
+    def kept(self, name: str, stand_ins=()):
+        return self.files.kept(game_pack.KEPT.format(name), stand_ins)
 
 
 # Helper geometry that ships with stages but is not meant to be seen.
@@ -302,7 +345,7 @@ def material_slots(index: PackIndex, gim_path: str, gim=None, report=None):
     for slot, material in enumerate(ET.fromstring(found[0]).iter('Material')):
         params = material.find('ParamTable')
         texture_path = None
-        for name in ('Tex0', 'DiffuseMap', 'BaseMap', 'AlbedoMap', 'Tex'):
+        for name in ('Tex0', 'DiffuseMap', 'BaseMap', 'AlbedoMap', 'Tex', 'BaseTex'):  # BaseTex: fx_advanced's picture
             element = params.find(name) if params is not None else None
             if element is not None and element.get('Value'):
                 texture_path = element.get('Value')

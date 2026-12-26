@@ -12,10 +12,11 @@ import os
 import re
 import struct
 import threading
-import xml.etree.ElementTree as ET
 import zlib
 from pathlib import Path
 from core import language
+from core.npk import game_pack
+from core.npk.game_xml import gim_mesh
 from core.logger import get_logger
 
 CACHE_VERSION = 4  # 4: text tables of the Chinese release (item_text_en)
@@ -180,6 +181,9 @@ class _MsgPack:
 class RootTables:
     """Reads dbx_new tables from the root res.npk packs (Documents patch layer first)."""
 
+    def __new__(cls, game, *_args, **_kwargs):
+        return super().__new__(PackedTables if game_pack.is_pack(game) else cls)
+
     def __init__(self, game: Path, options):
         from core.npk.npk_file import NPKFile
         from core.npk.stage_export import murmur3_32
@@ -219,6 +223,16 @@ class RootTables:
             self._rows[table] = rows
         return self._rows[table]
 
+    def kept_rows(self) -> dict:
+        """The tables decoded so far, name -> rows."""
+        return dict(self._rows)
+
+    def give_rows(self, read) -> None:
+        """Take decoded tables, name -> rows, from read(); it isn't called when this already has some."""
+        if not self._rows:
+            for table, rows in read().items():
+                self._rows.setdefault(table, rows)
+
     def _decode_rows(self, table: str) -> dict:
         header = self.read(f"dbx_new\\{table}.dbxhz")
         if header is None:
@@ -243,6 +257,23 @@ class RootTables:
         return out
 
 
+class PackedTables(RootTables):
+    """The tables of a game_pack folder, already decoded."""
+
+    def __init__(self, game, _options=None):  # pylint: disable=super-init-not-called
+        self.packs = []
+        self._rows = {}
+        self.files = game_pack.files_of(game)
+
+    def read(self, path: str) -> bytes | None:
+        number = self.files.numbers.get(game_pack.ROOT + path.replace("/", "\\").lower())
+        return None if number is None else self.files.data(number)
+
+    def _decode_rows(self, table: str) -> dict:
+        rows = self.files.kept(game_pack.TABLE.format(table))
+        return super()._decode_rows(table) if rows is None else rows
+
+
 def build_links(tables: RootTables, read_game_file) -> dict[str, dict]:
     """{mesh path (lower case): {'icon', 'name', 'item'}} for character meshes that are wardrobe items."""
     english = {
@@ -257,16 +288,7 @@ def build_links(tables: RootTables, read_game_file) -> dict[str, dict]:
 
     def mesh_for(gim):
         if gim not in meshes_of_gim:
-            mesh = gim.rsplit(".", 1)[0] + ".mesh"
-            data = read_game_file(gim)
-            if data:
-                try:
-                    attribute = ET.fromstring(data).get("Mesh")
-                    if attribute and attribute.lower() != "false":
-                        mesh = attribute
-                except ET.ParseError:
-                    pass
-            meshes_of_gim[gim] = mesh.replace("/", "\\").lower()
+            meshes_of_gim[gim] = gim_mesh(read_game_file, gim).replace("/", "\\").lower()
         return meshes_of_gim[gim]
 
     links: dict[str, dict] = {}
@@ -320,11 +342,20 @@ def _cache_path() -> Path:
         return Path(os.getcwd()) / "item_links_cache.json"
 
 
+def remember_links(game, links: dict) -> None:
+    """The mesh links of a game folder, known from elsewhere: mesh_links gives these."""
+    with _lock:
+        _memory.setdefault(str(Path(game)), links)
+
+
 def mesh_links(game, options, read_game_file) -> dict[str, dict]:
     """The mesh links for a game folder, from memory, the disk cache (if the packs are unchanged) or built."""
     game = Path(game)
     with _lock:
         if str(game) in _memory:
+            return _memory[str(game)]
+        if game_pack.is_pack(game):
+            _memory[str(game)] = game_pack.files_of(game).kept(game_pack.KEPT.format("links")) or {}
             return _memory[str(game)]
         tables = RootTables(game, options)
         stamp = tables.stamp()
