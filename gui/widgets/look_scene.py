@@ -8,16 +8,16 @@ from __future__ import annotations
 import math
 import queue
 import threading
-from functools import partial
+from functools import cached_property, partial
 from types import SimpleNamespace
 
 from PySide6 import QtCore, QtGui
 
 from core.logger import get_logger
 from gui.widgets.cartoon_render import Shading
-from gui.widgets.face_makeup_data import hair_is, hair_with_preset, saved_preset
+from gui.widgets.face_makeup_data import hair_is, hair_with_preset, outfit_dye_key, saved_dyes, saved_preset
 from gui.widgets.character_parts import CharacterParts
-from gui.widgets.face_makeup_widgets import POSE_ROLE, SOCKETS_ROLE, TEXTURE_ROLE
+from gui.widgets.face_makeup_widgets import GHOST_ROLE, POSE_ROLE, SOCKETS_ROLE, TEXTURE_ROLE
 from gui.widgets.face_makeup_workers import (
     _bake_worker,
     _load_hair_worker,
@@ -80,11 +80,23 @@ def _load(jobs, cancelled, results):
         if cancelled.is_set():
             return
         try:
-            loaded.append((what, key, call()))
+            loaded.append((what, key, call(loaded) if what == "dye" else call()))
         except Exception as exc:
             get_logger().exception("Favourite book: loading a look's %s failed", what)
             loaded.append((what, key, (None, None, None, str(exc))))
     results.put(loaded)
+
+
+def _bake_look_dyes(library, dyes, known, loaded):
+    """The look's outfit dyes baked into the shared cache (face_makeup_data.dye_outfit_items), on the loading thread."""
+    from gui.widgets.face_makeup_data import dye_outfit_items
+
+    pieces = dict(known)
+    pieces.update({key: value[1] for what, key, value in loaded if what == "part" and value and len(value) > 1})
+    for part_key, (path, texture, colours) in dyes.items():
+        if pieces.get(part_key):
+            dye_outfit_items(library, pieces[part_key], path, colours, texture=texture)
+    return None, None, None, ""
 
 
 class LookScene(CharacterParts):
@@ -111,7 +123,7 @@ class LookScene(CharacterParts):
         worn.difference_update(getattr(dialog, "_failed_parts", ()))
         loaded = getattr(dialog, "part_items", {})
         self.part_items = {key: loaded[key] for key in worn if key in loaded}
-        pose = (self._sex(), self.pose_clip_name())
+        pose = self._pose_key(self.pose_clip_name())
         self.pose_clips, self.pose_props = (
             {key: value for key, value in getattr(dialog, name, {}).items() if key == pose}
             for name in ("pose_clips", "pose_props")
@@ -130,7 +142,7 @@ class LookScene(CharacterParts):
             found = (option for option in self.options[sex][kind] if option.row.get("id") == wanted)
             self.choices[kind] = _Picked(next(found, None) if wanted is not None else None)
         wanted = state.get("hair")
-        hairs = (hair for hair in self.options["hair"]["hairs"] if hair["sex"] == sex)
+        hairs = sorted(self.options["hair"]["hairs"], key=lambda hair: hair["sex"] != sex)
         hair = next((hair for hair in hairs if hair_is(hair, wanted)), None)
         if hair is not None:
             hair = hair_with_preset(hair, saved_preset(hair, wanted, state.get("hair_preset")))
@@ -143,7 +155,8 @@ class LookScene(CharacterParts):
         self.wardrobe = {}
         for kind in dialog.wardrobe:
             wanted = (state.get("wardrobe") or {}).get(kind)
-            entries = [e for e in self.options["wardrobe"]["items"][sex][kind] if wanted and e["path"] == wanted]
+            entries = [e for side in (sex, "male" if sex == "female" else "female")
+                       for e in self.options["wardrobe"]["items"].get(side, {}).get(kind, ()) if wanted and e["path"] == wanted]
             texture = (state.get("recolours") or {}).get(kind)
             entry = next((e for e in entries if e.get("texture") == texture), entries[0] if entries else {})
             colours = [shown for shown, _hex in entry.get("colours") or ()]  # a pet's colour
@@ -151,6 +164,7 @@ class LookScene(CharacterParts):
                 TEXTURE_ROLE: (texture if texture in colours else None) if colours else entry.get("texture"),
                 SOCKETS_ROLE: entry.get("sockets") or [],
                 POSE_ROLE: entry.get("idle"),
+                GHOST_ROLE: entry.get("ghost"),
             }
             self.wardrobe[kind] = _Picked(entry.get("path"), roles)
         self.flipped = set(state.get("flipped") or ())
@@ -161,6 +175,14 @@ class LookScene(CharacterParts):
 
     def _size_two(self):
         return self.state.get("body_size") == 2
+
+    @property
+    def body_shape(self):
+        return self.state.get("body_shape") or {}
+
+    @cached_property
+    def outfit_dyes(self):  # the look's mythic outfit dyes ({outfit_dye_key: dye})
+        return saved_dyes(self.library, self.state.get("outfit_dyes"), self.wardrobe_choices())
 
     # loading
 
@@ -202,10 +224,18 @@ class LookScene(CharacterParts):
                 args = (_load_part_worker, "part", library, piece, texture, sockets)
                 jobs.append(("part", part, partial(_run, *args, sex=sex, key=part)))
         name = self.pose_clip_name()
-        if name and self.pose_clips.get((sex, name)) is None:
+        pose = self._pose_key(name)
+        if name and self.pose_clips.get(pose) is None:
             entry = self._pose_entry(name) or {}
             props = {"props": entry.get("props", []), "files": entry.get("prop_files", [])}
-            jobs.append(("pose", (sex, name), partial(_run, _load_pose_worker, "pose", library, (sex, name), **props)))
+            jobs.append(("pose", pose, partial(_run, _load_pose_worker, "pose", library, pose, **props)))
+        dyes = {}
+        for piece, texture, sockets in self.wardrobe_choices() if self.outfit_dyes else ():
+            colours = self.outfit_dyes.get(outfit_dye_key(library, piece, texture))
+            if colours:
+                dyes[self._part_key(piece, texture, sockets)] = (piece, texture, colours)
+        if dyes:
+            jobs.append(("dye", None, partial(_bake_look_dyes, library, dyes, dict(self.part_items))))
         bake = (_bake_worker, "baked", 0, library, folder, sex, self.look(), None, self._face_texture(folder))
         bake += (self.options["hair"], self.hair_choice())
         jobs.append(("makeup", None, partial(_run, *bake)))

@@ -8,19 +8,22 @@ from __future__ import annotations
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from core.language import shown, tr
-from gui.widgets.creator_buttons import _ArrowButton
 from gui.widgets.creator_motion import FadingCopy, MENU_IN, MENU_IN_ALPHA, Player, tinted, value
 from gui.widgets.creator_pointer import follow
 from gui.widgets.face_makeup_widgets import (
+    DETAILS_ARROW,
+    DETAILS_HEADING,
+    DETAILS_SMOKE,
     DIVIDER_ROOM,
     _capped,
+    _draw_details_heading,
     _draw_divider,
     _draw_fit,
     _draw_nine,
     _draw_toggle,
     _sprite,
-    _tall_box,
     _vary,
+    gu,
     scaled_style,
     tuned,
     ui_scale,
@@ -29,11 +32,8 @@ from gui.widgets.face_makeup_widgets import (
 
 class _TabSparkles(QtWidgets.QWidget):
     """
-    The warm dots that drift over the picked rail tab: the game's com_tab_left node_com_teb1 particle emitter
-    (particle_button_choose_01.plist): 10 dots, each living 4 ± 1 s, moving 20 ± 10 px/s from anywhere within
-    40 px of the tab's centre, shrinking from 30 ± 15 px to nothing, pale gold turning amber, added on top.
-    The emitter points up in its node, which the rail turns a quarter (as it turns the glow), so on screen the
-    dots drift right to left. Sizes are in the game's pixels, scaled to the rail (a game tab is about 108 px wide).
+    The warm dots drifting over the picked rail tab: the game's com_tab_left emitter (particle_button_choose_01.plist),
+    turned a quarter with the rail, so they drift right to left. In the game's pixels, scaled to the rail.
     """
 
     LIMIT = 10
@@ -351,11 +351,111 @@ class _WordTabBar(QtWidgets.QFrame):
         painter.end()
 
 
+class _DetailsSmoke(QtWidgets.QWidget):
+    """
+    The dark smoke behind the item's name and Layers: the game's own (com_details_right_main's img_bg), stretched by its
+    slices.
+    """
+
+    SLICES = (192, 148, 340, 267)  # the part that stretches (capInsets): x, y, width, height
+    PAST = (300, 243, 242)  # how far it reaches past the details' left, and over the window's top and right
+    LOWEST, BELOW = 657, 260  # it ends as low as in the game, or this far below a longer list
+
+    def __init__(self, sprites, parent=None):
+        super().__init__(parent)
+        self.sprites = sprites
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._drawn = None  # (the picture, the size, the scale, the smoke)
+
+    def cover(self, left: int, bottom: int):
+        """Behind details that start at left and end at bottom, up to the parent's top right corner."""
+        x = max(0, left - gu(self.PAST[0]))
+        self.setGeometry(x, 0, self.parentWidget().width() - x,
+                         max(gu(self.LOWEST), bottom + gu(self.BELOW)))
+
+    def paintEvent(self, _event):
+        art = _sprite(self.sprites, DETAILS_SMOKE)
+        if art is None:
+            return
+        key = (art, self.size(), ui_scale())
+        if self._drawn is None or self._drawn[0] is not art or self._drawn[1:3] != key[1:]:
+            smoke = QtGui.QPixmap(self.size())
+            smoke.fill(QtCore.Qt.GlobalColor.transparent)
+            painter = QtGui.QPainter(smoke)
+            painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
+            x, y, w, h = self.SLICES
+            columns, rows = (0, x, x + w, art.width()), (0, y, y + h, art.height())
+            right, top = self.width() + gu(self.PAST[2]), -gu(self.PAST[1])
+            across = (0, gu(x), right - gu(art.width() - x - w), right)
+            down = (top, top + gu(y), self.height() - gu(art.height() - y - h), self.height())
+            for i in range(3):
+                for j in range(3):
+                    painter.drawPixmap(
+                        QtCore.QRect(across[i], down[j], across[i + 1] - across[i], down[j + 1] - down[j]),
+                        art,
+                        QtCore.QRect(columns[i], rows[j], columns[i + 1] - columns[i], rows[j + 1] - rows[j]),
+                    )
+            painter.end()
+            self._drawn = (*key, smoke)
+        QtGui.QPainter(self).drawPixmap(0, 0, self._drawn[3])
+
+
+class _DetailsHeading(QtWidgets.QAbstractButton):
+    def __init__(self, sprites, fonts, text):
+        super().__init__()
+        self.sprites, self.fonts = sprites, fonts
+        self.setText(text)
+        self.setCheckable(True)
+        self.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        self.rescale()
+
+    def rescale(self):
+        self.setFixedHeight(gu(DETAILS_HEADING))
+
+    def sizeHint(self):
+        return QtCore.QSize(gu(317), gu(DETAILS_HEADING))
+
+    def paintEvent(self, _event):
+        painter = QtGui.QPainter(self)
+        painter.setFont(self.font())
+        _draw_details_heading(painter, QtCore.QRectF(self.rect()), self.sprites, self.fonts, self.text())
+        painter.end()
+
+
+class _DetailsArrow(QtWidgets.QAbstractButton):
+    def __init__(self, sprites):
+        super().__init__()
+        self.sprites, self.opened = sprites, True
+        self.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        self.rescale()
+
+    def rescale(self):
+        self.setFixedHeight(gu(40))
+
+    def sizeHint(self):
+        return QtCore.QSize(gu(80), gu(40))
+
+    def turn(self, opened: bool):
+        self.opened = opened
+        self.update()
+
+    def paintEvent(self, _event):
+        art = _sprite(self.sprites, DETAILS_ARROW)
+        if art is None:
+            return
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
+        painter.translate(self.width() / 2, self.height() / 2)
+        painter.rotate(-90 if self.opened else 90)
+        side = gu(30)
+        painter.drawPixmap(QtCore.QRectF(-side / 2, -side / 2, side, side), art, QtCore.QRectF(art.rect()))
+        painter.end()
+
+
 class _LayerPanel(QtWidgets.QFrame):
     """
-    The character's pieces as a small outliner, like Blender's: groups (Face, Hair, Outfit, Hat...) and their
-    meshes, each with the game's eye (pic_waiguan_yulan1) to hide or show it, in a gold-edged box of the game's.
-    Click the title to fold it away.
+    The character's pieces as a small outliner: groups (Face, Hair, Outfit...) and their meshes, each with the game's
+    eye to hide or show it. Made of the parts of the game's item description; its arrow and its heading fold it away.
     """
 
     changed = QtCore.Signal()
@@ -364,25 +464,23 @@ class _LayerPanel(QtWidgets.QFrame):
     ALONE = {"Owl": "owl", "Pet": "pet"}  # groups also exported on their own, with their motion
     export_wanted = QtCore.Signal(list, str)  # a group's pieces that are not hidden, and the format
     alone_wanted = QtCore.Signal(str, str)  # "owl" / "pet", and "pmx" (its model alone) or "vmd" (its motion)
+    PROPS = "Props"  # what the playing pose brings: the group, and each of its lines, exported on their own
+    props_wanted = QtCore.Signal(list, str)  # the props that are not hidden, and "pmx" or "vmd"
 
-    def __init__(self, sprites, parent=None):
+    def __init__(self, sprites, parent=None, fonts=None):
         super().__init__(parent)
         self.setObjectName("creatorLayers")
         self.sprites = sprites
         self.hidden: set[str] = set()
         self._groups: list = []
         self._eyes = None
-        self._box = None  # (the art, the border at the panel's size)
         layout = QtWidgets.QVBoxLayout(self)
-        layout.setSpacing(0)  # Blender's outliner: header strip, then the rows
-        self.title = _ArrowButton(sprites, tr("Layers"), before=True)
-        self.title.setCheckable(True)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        self.title = _DetailsHeading(sprites, fonts, tr("Layers"))
         self.title.setChecked(True)
         self.title.toggled.connect(self._fold)
-        self.title.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed)
         layout.addWidget(self.title)
-        self.divider = _Divider(sprites)
-        layout.addWidget(self.divider)
         self.tree = QtWidgets.QTreeWidget()
         self.tree.setColumnCount(2)
         self.tree.setHeaderHidden(True)
@@ -408,13 +506,17 @@ class _LayerPanel(QtWidgets.QFrame):
         self.tree.customContextMenuRequested.connect(self._group_menu)
         self.tree.viewport().installEventFilter(self)  # keeps the eyes on the right edge
         layout.addWidget(self.tree)
+        self.arrow = _DetailsArrow(sprites)
+        self.arrow.setAccessibleName(tr("Layers"))
+        self.arrow.clicked.connect(self.title.toggle)
+        layout.addWidget(self.arrow)
         self.rescale()
         self._fold(True)
 
     def rescale(self):
-        self.setFixedWidth(tuned(270))
-        # inside the box's stepped corners
-        self.layout().setContentsMargins(tuned(8), tuned(4), tuned(8), tuned(8))
+        self.setFixedWidth(gu(317))  # the game's details column
+        self.title.rescale()
+        self.arrow.rescale()
         self.tree.setIconSize(QtCore.QSize(tuned(20), tuned(20)))
         self.tree.header().resizeSection(self.EYE, tuned(30))
         self._fit_names()
@@ -427,20 +529,9 @@ class _LayerPanel(QtWidgets.QFrame):
             self._fit_names()
         return False
 
-    def paintEvent(self, _event):
-        painter = QtGui.QPainter(self)
-        art = _sprite(self.sprites, "pic_shaixuan_di")
-        if art is not None:
-            if self._box is None or self._box[0] is not art or self._box[1].size() != self.size():
-                self._box = (art, _tall_box(art, self.size()))
-            for _ in range(2):  # it is half see-through, too much over a bright stage
-                painter.drawPixmap(0, 0, self._box[1])
-        else:
-            painter.fillRect(self.rect(), QtGui.QColor(29, 26, 23, 225))
-
     def _fold(self, shown):
-        self.divider.setVisible(shown)
         self.tree.setVisible(shown)
+        self.arrow.turn(shown)
         self.adjustSize()
 
     def _eye(self, shown: bool):
@@ -470,7 +561,7 @@ class _LayerPanel(QtWidgets.QFrame):
         }
         self._groups = groups
         self.tree.clear()
-        keys = {tr(key): key for key in self.ALONE}
+        keys = {tr(key): key for key in (*self.ALONE, self.PROPS)}
         for title, names in groups:
             top = QtWidgets.QTreeWidgetItem([title, ""])
             top.setData(0, QtCore.Qt.ItemDataRole.UserRole, keys.get(title, ""))
@@ -493,9 +584,9 @@ class _LayerPanel(QtWidgets.QFrame):
                 shown = child.data(0, QtCore.Qt.ItemDataRole.UserRole) not in self.hidden
                 any_shown |= shown
                 child.setIcon(self.EYE, self._eye(shown))
-                child.setForeground(0, QtGui.QColor("#eadfc8" if shown else "#6f6658"))
+                child.setForeground(0, QtGui.QColor("#e8cea5" if shown else "#6f6658"))
             top.setIcon(self.EYE, self._eye(any_shown))
-            top.setForeground(0, QtGui.QColor("#e6cf9c" if any_shown else "#6f6658"))
+            top.setForeground(0, QtGui.QColor("#ffb93b" if any_shown else "#6f6658"))
 
     @staticmethod
     def _names(item) -> list[str]:
@@ -504,20 +595,27 @@ class _LayerPanel(QtWidgets.QFrame):
         return [one.data(0, QtCore.Qt.ItemDataRole.UserRole) for one in items]
 
     def _group_menu(self, place):
-        """On a group's line: export that group alone."""
+        """On a group's line, or a prop's: export that group (or prop) alone."""
         item = self.tree.itemAt(place)
-        if item is None or not item.childCount():
+        if item is None:
+            return
+        group = (item if item.childCount() else item.parent()).data(0, QtCore.Qt.ItemDataRole.UserRole) or ""
+        props = group == self.PROPS
+        if not item.childCount() and not props:
             return
         names = [name for name in self._names(item) if name not in self.hidden]
-        menu = _GameMenu(self.sprites, "layers", self)
+        menu = _GameMenu(self.sprites, "dropdown", self)
         menu.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
-        slot = self.ALONE.get(item.data(0, QtCore.Qt.ItemDataRole.UserRole) or "")
-        if slot:  # the model alone as PMX, its motion as VMD (they fit together), or both in one FBX
+        slot = self.ALONE.get(group)
+        if slot or props:  # the model alone as PMX, its motion as VMD (they fit together), or both in one FBX
             for label, kind in (("Export as PMX", "pmx"), ("Export motion as VMD", "vmd")):
-                menu.addAction(tr(label)).triggered.connect(
-                    lambda _checked=False, kind=kind: self.alone_wanted.emit(slot, kind)
-                )
-        for fmt in ("fbx",) if slot else self.FORMATS:
+                action = menu.addAction(tr(label))
+                if props:
+                    action.setEnabled(bool(names))
+                    action.triggered.connect(lambda _checked=False, kind=kind: self.props_wanted.emit(names, kind))
+                else:
+                    action.triggered.connect(lambda _checked=False, kind=kind: self.alone_wanted.emit(slot, kind))
+        for fmt in ("fbx",) if slot or props else self.FORMATS:
             action = menu.addAction(tr("Export as {}").format(fmt.upper()))
             action.setEnabled(bool(names))  # all of it is hidden: there is nothing to export
             action.triggered.connect(lambda _checked=False, fmt=fmt: self.export_wanted.emit(names, fmt))
@@ -535,17 +633,20 @@ class _LayerPanel(QtWidgets.QFrame):
         self.changed.emit()
 
     def sizeHint(self):
+        return QtCore.QSize(self.width(), self.full_height(self.title.isChecked()))
+
+    def full_height(self, unfolded: bool = True) -> int:
+        """Its height with the list open (or folded), whichever it is now."""
         rows = self.tree.topLevelItemCount() + sum(
             self.tree.topLevelItem(i).childCount()
             for i in range(self.tree.topLevelItemCount())
             if self.tree.topLevelItem(i).isExpanded()
         )
-        margins = self.layout().contentsMargins()
-        height = margins.top() + self.title.sizeHint().height() + margins.bottom()
-        if self.title.isChecked() and rows:  # unfolded, even while the panel is hidden
+        height = self.title.height() + self.arrow.height()
+        if unfolded and rows:  # unfolded, even while the panel is hidden
             self.tree.ensurePolished()
-            height += self.divider.height() + rows * self.tree.sizeHintForRow(0) + 2 * self.tree.frameWidth()
-        return QtCore.QSize(self.width(), height)
+            height += rows * self.tree.sizeHintForRow(0) + 2 * self.tree.frameWidth()
+        return height
 
 
 class _Tag(QtWidgets.QLabel):
@@ -575,9 +676,8 @@ class _Tag(QtWidgets.QLabel):
 
 class _ItemTitle(QtWidgets.QWidget):
     """
-    The picked item on the stage, as the game shows it: its name in the title face (wrapping onto more lines), the
-    game's fine rule with its dots (pic_tongyong_xian), its tags in the game's boxes (wrapping like words), and a small
-    line with the rarity and the file. Laid out by hand: fit(width) places everything and returns the height.
+    The picked item on the stage, as the game shows it: its name, the fine rule, its tags in boxes (wrapping like
+    words), and a small line with the rarity and the file. fit(width) places everything and returns the height.
     """
 
     GAP = 10
@@ -693,17 +793,17 @@ class _Divider(QtWidgets.QWidget):
 
 class _GameMenu(QtWidgets.QMenu):
     """
-    A menu in one of the game's boxes: "hide" is the Hide popup's, with smaller lines (it has more of them), "layers"
-    is the one the Layers panel has. What can be on or off has the Hide popup's round box on the right.
+    A menu in the game's dark box: "hide" as the Hide popup, with smaller lines (it has more of them), "dropdown" as
+    the game's dropdown (com_dropdown_box_2, the tailor's share menu), lower lines too: words in the middle, a thin
+    line between two. What can be on or off has the Hide popup's round box on the right, and its words on the left.
     """
 
     # The text, the round box and how far in the words start, in a window 860 px tall
-    LOOKS = {"hide": (17, 26, 11), "layers": (15, 22, 14)}
+    LOOKS = {"hide": (17, 26, 11), "dropdown": (18, 24, 18)}
 
     def __init__(self, sprites, look: str, parent=None, title: str = ""):
         super().__init__(title, parent)
         self.sprites, self.look = sprites, look
-        self._box = None  # (the art, the Layers box at the menu's size)
         self.setObjectName("creatorPopover")
         self.setProperty("look", look)
         self.setWindowFlag(QtCore.Qt.WindowType.FramelessWindowHint)
@@ -711,21 +811,29 @@ class _GameMenu(QtWidgets.QMenu):
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground)
 
     def _draw_back(self, painter):
-        art = _sprite(self.sprites, "pic_tongyong_xialadi" if self.look == "hide" else "pic_shaixuan_di")
+        art = _sprite(self.sprites, "pic_tongyong_xialadi")
         if art is None:
             painter.fillRect(self.rect(), QtGui.QColor(20, 18, 16, 235))
-        elif self.look == "hide":
-            _draw_nine(painter, QtCore.QRectF(self.rect()), art, 18)
         else:
-            if self._box is None or self._box[0] is not art or self._box[1].size() != self.size():
-                self._box = (art, _tall_box(art, self.size()))
-            for _ in range(6):  # half see-through, and the Layers panel's words can be behind it
-                painter.drawPixmap(0, 0, self._box[1])
+            _draw_nine(painter, QtCore.QRectF(self.rect()), art, 18)
+
+    def _over_button(self):
+        """A dropdown opens above the middle of its button, inside the window."""
+        button = self.parentWidget()
+        if self.look != "dropdown" or not isinstance(button, QtWidgets.QAbstractButton):
+            return
+        window = button.window()
+        left, top = window.mapToGlobal(QtCore.QPoint(0, 0)).toTuple()
+        x, y = button.mapToGlobal(QtCore.QPoint(button.width() // 2, 0)).toTuple()
+        y -= self.height() + tuned(8)
+        if y >= top:  # else where Qt put it
+            self.move(max(left, min(x - self.width() // 2, left + window.width() - self.width())), y)
 
     # Qt's Windows 11 style gives menus a shadow, again with each new style sheet. It shows through this one, unevenly
     # as its lines are redrawn.
     def showEvent(self, event):
         self.setGraphicsEffect(None)
+        self._over_button()
         super().showEvent(event)
         follow(self)
 
@@ -743,21 +851,26 @@ class _GameMenu(QtWidgets.QMenu):
         font = QtGui.QFont(self.font())
         font.setPixelSize(text)
         painter.setFont(font)
-        for action in self.actions():
+        dropdown = self.look == "dropdown"
+        shown = [action for action in self.actions() if not self.actionGeometry(action).isEmpty()]
+        line = _sprite(self.sprites, "pic_tongyong_xialafenxian")
+        for action in shown:
             rect = QtCore.QRectF(self.actionGeometry(action))
-            if rect.isEmpty():  # hidden
-                continue
             if action.isSeparator():
                 _draw_divider(painter, rect, self.sprites)
                 continue
             picked = action is self.activeAction() and action.isEnabled()
-            if picked and self.look == "layers":
-                painter.fillRect(rect, QtGui.QColor(214, 170, 90, 30))  # as the Layers panel's lines
+            if dropdown and line is not None and action is not shown[-1]:
+                wide = rect.width() * 0.78
+                painter.drawPixmap(QtCore.QRectF(rect.center().x() - wide / 2, rect.bottom() - 1, wide, tuned(2)), line,
+                                   QtCore.QRectF(line.rect()))
             painter.setOpacity(1.0 if action.isEnabled() else 0.4)
-            painter.setPen(QtGui.QColor("#ffffff" if picked else "#eadfc8"))
+            painter.setPen(QtGui.QColor("#ffffff" if picked else "#e9d3a9" if dropdown else "#eadfc8"))
+            middle = dropdown and not action.isCheckable()
+            across = QtCore.Qt.AlignmentFlag.AlignHCenter if middle else QtCore.Qt.AlignmentFlag.AlignLeft
             painter.drawText(
-                rect.adjusted(start, 0, 0, 0),
-                int(QtCore.Qt.AlignmentFlag.AlignVCenter | QtCore.Qt.AlignmentFlag.AlignLeft)
+                rect.adjusted(0 if middle else start, 0, 0, 0),
+                int(QtCore.Qt.AlignmentFlag.AlignVCenter | across)
                 | int(QtCore.Qt.TextFlag.TextHideMnemonic),
                 action.text(),
             )

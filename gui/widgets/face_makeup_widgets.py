@@ -4,25 +4,14 @@ Main Character Creator widgets: the game-style tile grids, round buttons, swatch
 
 from __future__ import annotations
 
-import math
 import random
 import re
 
 import numpy as np
-from PySide6 import QtCore, QtGui, QtWidgets
-from core.language import current, shown, tr
+from PySide6 import QtCore, QtGui
+from core.language import current, shown
 from core.npk.game_tables import TRAITS
-from gui.widgets.creator_motion import (
-    HOVER_SCALE,
-    MENU_IN,
-    MENU_IN_ALPHA,
-    FadingCopy,
-    HoverMotion,
-    Player,
-    tinted,
-    value,
-)
-from gui.widgets.creator_pointer import follow
+from gui.widgets.creator_motion import value
 
 ICON_ROLE = QtCore.Qt.ItemDataRole.UserRole + 61
 
@@ -30,10 +19,9 @@ ICON_ROLE = QtCore.Qt.ItemDataRole.UserRole + 61
 TEXTURE_ROLE = QtCore.Qt.ItemDataRole.UserRole + 62  # a recolour's own texture (same mesh, other colours)
 
 
-# The game lays its screens out in units of a 1334 x 750 grid. On PC it shows them at one pixel per unit in a window
-# 1080 px tall (1920 wide) and scales that with the window, its panels stretching to fill the rest (its tiles sit
-# 141 units, 100 px, apart in a window 768 px tall). The Creator does the same: sizes from the game's layouts are in
-# its units (gu), and the few drawn by eye are tuned for a window 860 px tall and scale along (tuned).
+# The game lays its screens out in units of a 1334 x 750 grid; on PC, one pixel per unit in a window 1080 px tall,
+# scaled with the window. The Creator does the same (gu); the few sizes drawn by eye are tuned for a window 860 px
+# tall and scale along (tuned).
 PC_SCREEN = QtCore.QSizeF(1920, 1080)
 TUNED_SCALE = 860 / 1080
 _ui_scale = [TUNED_SCALE]
@@ -70,9 +58,8 @@ TAB_GAP_UNITS = 10
 TAB_ICON_UNITS = 58  # the tab icons, at their own size
 TILE_UNITS = (141, 130)  # the list's tile template
 LIST_MARGIN = 34  # px round the list's tiles in a window 860 px tall (the halo's room and the page margins)
-# The Filter button: its box (pic_haogandu_di03) and the lit one it has while it filters (pic_haogandu_di04) are
-# left_tab_list's node_left_screen. The script moves the rest of its parts: they were measured on the game at full
-# size, from the box's left edge and its middle (right, down)
+# The Filter button's box (pic_haogandu_di03; di04 while it filters) is left_tab_list's node_left_screen. The script
+# moves its other parts: measured on the game, from the box's left edge and middle (right, down)
 FILTER_UNITS, FILTER_LIT = (198, 36), (212, 50)
 FILTER_TEXT, FILTER_TEXT_AT = 24, 35
 FILTER_TEXT_COLOR = "#b6a281"  # txt_screen_0's: the same while it filters
@@ -192,12 +179,10 @@ SKIN_SPRITE_PREFIX = "pic_chuangjue_fuse_"
 
 # The hair dye column's buttons, from the game's node_hair_color_template: each part as
 # (sprite, its size, its scale, where its middle is in the template's 90 x 80 button)
+DYE_SEAL = ((60, 60), 1.0, (45, 38.3))  # a colour's seal: its size, scale and middle
 DYE_PARTS = {
     "original": (("pic_chuangjue_wu2", (80, 80), 0.88, (45, 39)),),
-    "dye": (
-        ("pic_chuangjue_fuse_1", (60, 60), 1.0, (43.2, 40)),  # tinted with the dye's colour
-        ("pic_fase_zhezhao", (100, 96), 0.65, (43, 40)),
-    ),  # no potion bottle: in the game it marks a dye brewed in its potion screen, which the Creator has not
+    "seal": (),  # the button's own seal (a preset's picture, a dye in its colours)
     "add": (
         ("pic_tongyong_anniu03_001", (78, 78), 0.7, (45, 40)),
         ("pic_jd_tianjia", (58, 58), 0.8, (45, 40)),
@@ -205,7 +190,9 @@ DYE_PARTS = {
 }
 DYE_PICKED = ("pic_chuangjue_xuanzhong", (105, 103), 0.58, (45, 40))
 DYE_TEMPLATE = (90, 80, 1.2)  # the button's size and scale in the game
-DYE_UNSET = (34, 31, 30)  # the colour disc while no colour is chosen: near black, as in the game
+DYE_PITCH = 80  # from one button to the next, in units
+DYE_PRESETS = tuple(f"pic_fase_{number}" for number in range(1, 9))  # a basic hairstyle's preset colours
+DYE_SEALS = ("pic_fase_ranfa02", "pic_fase_ranfa01")  # a dye's seal, and where its colour goes
 DYE_SPRITES = {part[0] for parts in DYE_PARTS.values() for part in parts}
 
 UI_SPRITES = {
@@ -282,9 +269,8 @@ UI_SPRITES = {
 }
 
 
-# The parts of a tile (item_template_2), in game units: their size, then where their middle is from the tile's (right,
-# up). They are drawn in this order: disc, halo, icon, tick. Clothes, hair and the like have smaller icons than the
-# face's items (FACE_ITEM): the layout only has the latter's, so the others' was measured on the game at full size.
+# The parts of a tile (item_template_2), in game units: size, then their middle from the tile's (right, up), in
+# drawing order. The layout only has the face items' icon size (FACE_ITEM); the others' was measured on the game.
 DISC_UNITS = (153 * 0.9, 147 * 0.9, 2, 1)
 PLAIN_DISC_UNITS = (117, 117, 2, 1)  # pic_fushi_diban, for items without a rarity: as wide as the others look
 BLANK_UNITS = (80, 80, 0, 0)  # the "None" tile's mark
@@ -303,6 +289,8 @@ BUTTON_DISC = "pic_tongyong_anniu03_001"
 RESET_UNITS = (72, 78 * 0.87, (60 * 1.07 * 0.87, 60 * 1.07 * 0.87), 0)  # node_btn_group: btn_empty
 BROWSE_UNITS = (72, 78 * 0.85, (64 * 0.85, 64 * 0.85), 0)  # btn_browse, the eye
 ARROW_UNITS = (44, 0, (32 * 1.1, 36 * 1.1), 0)  # pnl_btn_arrow: no disc
+BODY_UNITS = (72, 78 * 0.85, (40 * 0.97, 56 * 0.97), 0)  # the body sliders: the eye's disc and the figure
+BODY_FIGURE = "pic_body_figure"  # the game's body-size figure without its numeral, in data/creator/body
 FLIP_UNITS = (80, 80 * 0.9, (64 * 0.9, 64 * 0.9), 0)  # btn_qiehuan, btn_brooch
 # The face detail's flip button, which the game does not have: its tab's icon and a pair of arrows, on the same disc.
 # Each is (sprite, its width, its middle from the disc's, degrees clockwise), where the disc is 80 wide.
@@ -312,10 +300,9 @@ FLIP_DETAIL_PARTS = (
 )
 SORT_DISC = "pic_tongyong_anniu01_001"
 SORT_UNITS = (66, 50, (64 * 0.8, 64 * 0.8), 1)  # left_tab_list's node_left_screen: pnl_btn_folding
-# Reset, the eye and the arrow: their middles from the list's edge, and how far up from the bottom. The first two are
-# 89 apart in the layout; where they start, the arrow's place and the height were measured on the game at full size
-# (its script moves the group).
-VIEW_BUTTONS_X, VIEW_BUTTONS_UP = (48, 48 + 89, 48 + 89 + 58), 48
+# Reset, the eye, the body sliders (not in the game) and the arrow: their middles from the list's edge, and how far up.
+# The first two are 89 apart in the layout; the rest was measured on the game.
+VIEW_BUTTONS_X, VIEW_BUTTONS_UP = (48, 48 + 89, 48 + 89 * 2, 48 + 89 * 2 + 58), 48
 TILE_ICON_PIXELS = 120  # icons are loaded at this size: a little over the largest shown on a 1080 px tall screen
 
 
@@ -326,6 +313,8 @@ LOOSE_SPRITES = {
     "bg_fuzhuangdian_caidandi": "ui\\_bigbg\\bg_fuzhuangdian_caidandi",
     "particle_button_choose_01": "ui\\com_tab_left\\resource\\vx\\particle_button_choose_01",
     "pic_tongyong_quesheng_01": "ui\\_com_image\\quesheng\\pic_tongyong_quesheng_01",
+    **{name: "image\\face\\icons\\" + name for name in DYE_PRESETS},
+    **{name: "image\\potion\\potion\\" + name for name in DYE_SEALS},
 }
 
 
@@ -346,8 +335,16 @@ DIVIDER, DIVIDER_ROOM = "line_xinxi_01", 16  # the line with diamonds, and its r
 UI_SPRITES |= {DIVIDER}
 # creator_switch: the boy and girl switch and the glow of a tap
 UI_SPRITES |= {"pic_xuanjue_di_02", "pic_xuanjue_di_03", "pic_xuanjue_nan", "pic_xuanjue_nv"}
+# The game's item details, top right (com_details_right): the smoke behind them, a heading's strip, the fold arrow
+DETAILS_SMOKE, DETAILS_STRIP, DETAILS_ARROW = "bg_tongyong_tips_yanwudi", "bg_tongyong_tips_baidi", "btn_jiantou_02"
+UI_SPRITES |= {DETAILS_STRIP, DETAILS_ARROW}
+UI_SHEETS += ("ui\\com_details_right\\resource\\plist1",)
+LOOSE_SPRITES[DETAILS_SMOKE] = "ui\\com_details_right\\resource\\bigpic\\" + DETAILS_SMOKE
 UI_SPRITES |= {"pic_xianlu_heidi"}  # the soft dark shape behind the 3D / Texture tabs
 UI_SPRITES |= {"pic_tongyong_yeqiandi_010"}  # the tab strip's own background (STRIP_BACK)
+# the body sliders (creator_body): the Adjust Colour wheel's line and its star
+UI_SHEETS += ("ui\\senior_tailor\\resource\\senior_tailor_main11",)
+UI_SPRITES |= {"pic_mofacaifeng_tiaose_xian01_fen01", "pic_mofacaifeng_tiaose_xian01_fen02"}
 UI_SPRITES |= {"btn_xuanjue_qiehuan", "common_click_tushuguan_halo", "common_click_lizi006"}
 UI_SPRITES |= {f"common_click_jinlin_ripples_{number:05d}" for number in range(16)}
 UI_SPRITES |= {f"common_click_currents_smoke_{number:05d}" for number in range(15)}
@@ -359,9 +356,8 @@ LOOSE_SPRITES.update(FAVOURITE_LOOSE)
 
 RARITY_ROLE = QtCore.Qt.ItemDataRole.UserRole + 65  # the item's rarity, 1 Basic ... 5 Mythic
 
-# The game's lists pop their tiles in one after another when they open (ScrollView.set_data(...,
-# is_need_play_init_anim -> UiUtil.show_node_list_action): tile i waits 0.05 s * i, then slides 30 px up into
-# place (MoveTo 0.3 s, EaseCubicActionOut) while fading in (FadeTo 0.3 s, linear).
+# The game's lists pop their tiles in one after another (UiUtil.show_node_list_action): tile i waits 0.05 s * i, then
+# slides 30 px up (0.3 s, EaseCubicActionOut) while fading in (0.3 s, linear).
 POP_TIME = 0.3  # seconds for one tile to slide in
 POP_STEP = 0.05  # delay between tiles, in list order
 POP_LAST = 0.9  # no tile starts later than this (the game animates only the tiles it has drawn)
@@ -389,6 +385,7 @@ SORT_ROLE = QtCore.Qt.ItemDataRole.UserRole + 68  # the sort key the lists are o
 TAGS_ROLE = QtCore.Qt.ItemDataRole.UserRole + 69  # the item's tags (item.item_tags keys)
 POSE_ROLE = QtCore.Qt.ItemDataRole.UserRole + 70  # an outfit's own idle pose (a quick_action clip)
 LEISURE_ROLE = QtCore.Qt.ItemDataRole.UserRole + 72  # an outfit's second idle (role_dress idle_action_2)
+GHOST_ROLE = QtCore.Qt.ItemDataRole.UserRole + 74  # the special skin an outfit gives (ghost_of)
 LOCAL_ROLE = QtCore.Qt.ItemDataRole.UserRole + 71  # the item's name in the app's language (None: its text)
 COLOURS_ROLE = QtCore.Qt.ItemDataRole.UserRole + 73  # a pet's colours: [(texture or None, swatch hex)]
 FILTER_TRAITS = (("none", "None"),) + TRAITS  # the filter's Trait column after "All", in the game's order
@@ -402,10 +399,8 @@ def item_text(combo, row: int) -> str:
     return combo.itemData(row, LOCAL_ROLE) or shown(combo.itemText(row))
 
 
-# The game's fonts (res\\ui\\font, the Documents patch layer first): the decorative small-caps face of its
-# titles and buttons, and the book serif of its other text. Read from the install, never copied.
-# The fonts by file, in preference order per role. Their internal names can be Chinese ("Source Han Serif CN",
-# "uifont_cn") even though the Latin letters are the game's own, so files are picked by name, not by family.
+# The game's fonts (res\\ui\\font, the Documents patch layer first), read from the install, never copied: by file, in
+# order per role (their internal names can be Chinese even though the Latin letters are the game's own).
 GAME_FONT_FILES = {
     "title": ("uifont_en_title_2.ttf", "uifont_en_title.ttf"),
     "body": ("uifont_en.ttf", "uifont_en_title.ttf"),
@@ -477,8 +472,8 @@ CREATOR_STYLE = """
 QMenu#creatorPopover { background: transparent; border: none; }
 QMenu#creatorPopover[look="hide"] { padding: 8px; font-size: 17px; }
 QMenu#creatorPopover[look="hide"]::item { padding: 0 46px 0 11px; min-height: 36px; }
-QMenu#creatorPopover[look="layers"] { padding: 10px 8px; font-size: 15px; }
-QMenu#creatorPopover[look="layers"]::item { padding: 6px 40px 6px 14px; }
+QMenu#creatorPopover[look="dropdown"] { padding: 4px 6px; font-size: 18px; }
+QMenu#creatorPopover[look="dropdown"]::item { padding: 0 44px 0 44px; min-height: 48px; }
 QMenu#creatorPopover::separator { height: 14px; margin: 0; background: transparent; }
 #creatorRail { background: transparent; border: none; }
 /* App themes give every widget a background (the dark theme: grey); the rail and the list keep their own */
@@ -498,15 +493,10 @@ QMenu#creatorPopover::separator { height: 14px; margin: 0; background: transpare
 #creatorFilterPanel { background: transparent; border: none; }
 #creatorFilterBar { background: transparent; }
 #creatorLayers { background: transparent; border: none; }
-#creatorLayers QToolButton { border: none; background: transparent; color: #e6cf9c; padding: 5px 8px;
-    text-align: left; font-size: 15px; }
-#creatorLayers QToolButton[arrow="before"] { padding-left: 34px; }
-#creatorLayers QToolButton:hover, #creatorLayers QToolButton:pressed, #creatorLayers QToolButton:checked {
-    background: transparent; border: none; }
-#creatorLayers QTreeWidget { background: transparent; border: none; color: #eadfc8; outline: none; font-size: 15px; }
+#creatorLayers QTreeWidget { background: transparent; border: none; color: #e8cea5; outline: none; font-size: 16px; }
 #creatorLayers QTreeWidget::item { padding: 3px 0; border: none; }
 #creatorLayers QTreeWidget::item:hover { background: rgba(214, 170, 90, 30); }
-#creatorLayers QTreeWidget::item:selected { background: transparent; color: #eadfc8; }
+#creatorLayers QTreeWidget::item:selected { background: transparent; color: #e8cea5; }
 #creatorFilterHeading { color: #e6cf9c; font-size: 21px; padding: 6px 0 10px 0; background: transparent; }
 QListView#creatorTiles { background: transparent; border: none; }
 """
@@ -751,6 +741,25 @@ def _wide(art, width: int, end: int):
     return _capped(art, QtCore.QSize(width, art.height()), (end, 0, art.width() - 2 * end, art.height()))
 
 
+DETAILS_HEADING = 36  # a details heading's height, in game units
+
+
+def _draw_details_heading(painter, rect: QtCore.QRectF, sprites, fonts, text: str):
+    painter.save()
+    painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
+    strip = _sprite(sprites, DETAILS_STRIP)
+    if strip is not None:
+        painter.drawPixmap(rect, strip, QtCore.QRectF(strip.rect()))
+    font = QtGui.QFont(painter.font())
+    if (fonts or {}).get("body"):
+        font.setFamily(fonts["body"])
+    font.setPixelSize(gu(24))
+    painter.setFont(font)
+    painter.setPen(QtGui.QColor(255, 185, 59))
+    painter.drawText(rect, QtCore.Qt.AlignmentFlag.AlignVCenter | QtCore.Qt.AlignmentFlag.AlignLeft, text)
+    painter.restore()
+
+
 def _draw_divider(painter, rect: QtCore.QRectF, sprites):
     """The game's ornament line (DIVIDER) in the middle of rect, smaller if it is too narrow, else a plain line."""
     art = _sprite(sprites, DIVIDER)
@@ -778,20 +787,6 @@ def _draw_toggle(painter, box: QtCore.QRectF, sprites, on: bool):
         _draw_fit(painter, box.adjusted(-2 * unit, -6 * unit, 6 * unit, 0), tick)
 
 
-def _tinted(pixmap: QtGui.QPixmap, color: QtGui.QColor) -> QtGui.QPixmap:
-    """The sprite with its colours multiplied by color, as the game tints a sprite."""
-    out = QtGui.QPixmap(pixmap.size())
-    out.fill(QtCore.Qt.GlobalColor.transparent)
-    painter = QtGui.QPainter(out)
-    painter.drawPixmap(0, 0, pixmap)
-    painter.setCompositionMode(QtGui.QPainter.CompositionMode.CompositionMode_Multiply)
-    painter.fillRect(out.rect(), color)
-    painter.setCompositionMode(QtGui.QPainter.CompositionMode.CompositionMode_DestinationIn)
-    painter.drawPixmap(0, 0, pixmap)  # back to the sprite's own outline
-    painter.end()
-    return out
-
-
 # The classes live in topic modules now (they import the groundwork above, so they come last); imported here
 # so that every face_makeup_widgets.<name> still works
 from gui.widgets.creator_lists import (  # noqa: E402, F401
@@ -817,9 +812,9 @@ from gui.widgets.creator_buttons import (  # noqa: E402, F401
     _PlateButton,
     _PlateBar,
     _RoundButton,
+    _SwatchPopup,
     _ExpandArrow,
     _BodySizeButton,
-    _SwatchPopup,
 )
 from gui.widgets.creator_panels import (  # noqa: E402, F401
     _TabSparkles,
@@ -827,6 +822,7 @@ from gui.widgets.creator_panels import (  # noqa: E402, F401
     _WordTab,
     _WordTabBar,
     _MenuBack,
+    _DetailsSmoke,
     _LayerPanel,
     _Tag,
     _ItemTitle,

@@ -42,8 +42,11 @@ The branch starts from NeoXtractor commit `e9b3cdb` (19 April 2026) and adds the
   export by jaylac23, commit `cbb4d02`), changed to write this branch's mesh data and several pieces at once,
   each with its own material and texture, on one skeleton.
 - New: the Main Character Creator (`gui/widgets/face_makeup_*`, `creator_*`, `character_parts.py`, `look_scene.py`,
-  `flat_stage.py`, `core/npk/face_makeup.py`, `hair_dye.py`, `accessory_sockets.py`, `game_tables.py`) with its
-  Favourite book and pet colours; outfit and pose effects (`core/npk/sfx_effects.py`, `sfx_particles.py`,
+  `flat_stage.py`, `kept_files.py`, `core/npk/face_makeup.py`, `hair_dye.py`, `accessory_sockets.py`, `game_tables.py`,
+  `game_xml.py`, `game_pack.py`) with its Favourite book and pet colours; the outfit dye and its tailor screen
+  (`core/npk/outfit_dye.py`, `dye_share.py`, `gui/widgets/creator_tailor.py`, `tailor_room.py`, `ui_layout.py`,
+  `ui_material.py`, `ui_shaders.py`); the body sliders and pieces worn by either character (`creator_body.py`,
+  `scene_body.py`, `core/mesh_converter/body_size.py`, `rig_fit.py`, `moved_clip.py`); outfit and pose effects (`core/npk/sfx_effects.py`, `sfx_particles.py`,
   `effect_shading.py`, `gui/widgets/effect_render.py`, `creator_effects.py`); character shading
   (`core/npk/cartoon_shading.py`, `gui/widgets/cartoon_render.py`: our own shaders, written to match the game's
   look); its Chinese texts (`core/language.py`, `language_zh.py`); character and animation exports
@@ -73,3 +76,7 @@ Vorbis. It is distributed under ww2ogg's own licence (`core/wem/LICENSE.ww2ogg.m
 `core/mesh_converter/ray_common.py` contains `Materials/material_common_2.0.fxsub` from
 [ray-mmd](https://github.com/ray-cast/ray-mmd) (Copyright (C) 2016-2018 Rui, MIT licence), with NeoXtractor's hooks
 added. The licence is kept in that file and written as `RAY_LICENSE.txt` beside every exported ray material.
+
+The pictures in `data/creator` (the character switch, the Body button and the tailor button) come from Harry Potter:
+Magic Awakened, some of them edited. They belong to NetEase and Warner Bros. and are not covered by this project's
+licence.

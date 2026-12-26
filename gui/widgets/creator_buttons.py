@@ -1,13 +1,14 @@
 """
 The Creator's buttons, drawn with the game's art: round buttons, the common plate buttons (Wear, ...) and their
 bar, arrow buttons, the Favourite book's button, the list's expand arrow, the body size switch and the hair
-dye swatches.
+colours' seals.
 """
 
 from __future__ import annotations
 
 import math
 
+import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from core.language import tr
@@ -16,8 +17,10 @@ from gui.widgets.creator_pointer import follow
 from gui.widgets.face_makeup_widgets import (
     DYE_PARTS,
     DYE_PICKED,
+    DYE_PITCH,
+    DYE_SEAL,
+    DYE_SEALS,
     DYE_TEMPLATE,
-    DYE_UNSET,
     GOLD,
     PLATE,
     PLATE_AREA,
@@ -31,7 +34,6 @@ from gui.widgets.face_makeup_widgets import (
     _drawn_bounds,
     _sprite,
     _tall_box,
-    _tinted,
     _wide,
     gu,
     tuned,
@@ -176,6 +178,7 @@ class _PlateButton(_Grows, _ArrowButton):
         self.arrow = arrow
         self.hover = 0.0  # 1 when pointed at
         self._art = {}
+        self.fonts = None  # the game's faces, for a button outside the style that gives the action bar its title face
         self.set_grows(self._hovered)
 
     @staticmethod
@@ -187,6 +190,8 @@ class _PlateButton(_Grows, _ArrowButton):
 
     def _font(self):
         font = QtGui.QFont(self.font())
+        if (self.fonts or {}).get("title"):
+            font.setFamily(self.fonts["title"])
         font.setPixelSize(max(8, round(PLATE_TEXT * self.unit())))
         return font
 
@@ -337,6 +342,28 @@ class _BodySizeButton(QtWidgets.QAbstractButton):
         )
 
 
+def dye_seal(sprites, colour) -> QtGui.QPixmap | None:
+    """
+    The game's seal for a hair dye of a colour, (r, g, b) 0..1 (its shader hair_color_multiply: the white seal, tinted
+    as far as the mask says); None without its art.
+    """
+    base, mask = (_sprite(sprites, name) for name in DYE_SEALS)
+    if base is None or mask is None:
+        return None
+
+    def pixels(pixmap):
+        image = pixmap.toImage().convertToFormat(QtGui.QImage.Format.Format_RGBA8888)
+        rows = np.frombuffer(image.constBits(), np.uint8).reshape(image.height(), image.bytesPerLine())
+        return rows[:, : image.width() * 4].reshape(image.height(), image.width(), 4) / 255.0
+
+    out = pixels(base).copy()
+    out[..., :3] *= 1.0 + (np.asarray(colour[:3], float) - 1.0) * pixels(mask)[..., :1]
+    data = (np.clip(out, 0, 1) * 255.0 + 0.5).astype(np.uint8)
+    height, width = data.shape[:2]
+    image = QtGui.QImage(data.tobytes(), width, height, width * 4, QtGui.QImage.Format.Format_RGBA8888)
+    return QtGui.QPixmap.fromImage(image.copy())
+
+
 class _RoundButton(_Grows, QtWidgets.QAbstractButton):
     """A round button like the game's: a disc with a sprite, a colour or a short label; gold ring when on."""
 
@@ -345,7 +372,6 @@ class _RoundButton(_Grows, QtWidgets.QAbstractButton):
         self.sprites, self.sprite, self.label = sprites, sprite, text
         self.color = None
         self.fill = False  # the sprite covers the whole disc (skin swatches)
-        self.bare_swatch = False  # the colour alone, edge to edge, its ring shown only when pointed at (hair dyes)
         # With one of these two, the button also needs its units (set_units)
         self.backdrop = None  # a game disc sprite under the icon, instead of the drawn round frame
         self.bare = False  # the icon alone, no disc (the game's collapse chevron)
@@ -355,6 +381,8 @@ class _RoundButton(_Grows, QtWidgets.QAbstractButton):
         self.fade = 1.0
         self.units = None  # the game's sizes for it (as RESET_UNITS), instead of base
         self.dye = None  # a key of DYE_PARTS: drawn as the game's hair dye button
+        self.seal = None  # a "seal" button's picture: a sprite's name, or a pixmap
+        self.dye_scale = None  # its size in the window of all dyes, in a square place; None: the column's
         self.rescale()
         self.setAccessibleName(tip)  # for screen readers: the Creator's buttons have no pop-ups, as in the game
         self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
@@ -365,6 +393,10 @@ class _RoundButton(_Grows, QtWidgets.QAbstractButton):
         self.rescale()
 
     def rescale(self):
+        if self.dye is not None:  # the game's column: the buttons touch
+            size = self.dye_scale
+            self.setFixedSize(gu(DYE_PITCH * size if size else DYE_TEMPLATE[0]), gu(DYE_PITCH * (size or 1)))
+            return
         side = gu(self.units[0]) if self.units else tuned(self.base)
         self.setFixedSize(side, side)
 
@@ -395,19 +427,19 @@ class _RoundButton(_Grows, QtWidgets.QAbstractButton):
         painter.drawPixmap(box, icon, QtCore.QRectF(icon.rect()))
 
     def _paint_dye(self, painter) -> bool:
-        """The game's hair dye button, part by part as its template places them; False without its art."""
+        """The game's hair colour button, part by part as its template places them; False without its art."""
         parts = list(DYE_PARTS[self.dye])
+        if self.dye == "seal":
+            parts.append((self.seal, *DYE_SEAL))
         if self.isChecked():
             parts.append(DYE_PICKED)
-        if any(_sprite(self.sprites, part[0]) is None for part in parts):
+        parts = [(_sprite(self.sprites, part[0]) if isinstance(part[0], str) else part[0], *part[1:]) for part in parts]
+        if any(part[0] is None for part in parts):
             return False
         width, height, scale = DYE_TEMPLATE
-        unit = self.width() / (height * scale) * self.grown()
+        unit = ui_scale() * self.grown() * (self.dye_scale or 1)
         middle = QtCore.QRectF(self.rect()).center()
-        for name, (w, h), size, (x, y) in parts:
-            pixmap = _sprite(self.sprites, name)
-            if name == "pic_chuangjue_fuse_1":
-                pixmap = _tinted(pixmap, QtGui.QColor(self.color) if self.color else QtGui.QColor(*DYE_UNSET))
+        for pixmap, (w, h), size, (x, y) in parts:
             w, h = w * size * scale * unit, h * size * scale * unit
             at = QtCore.QPointF(
                 middle.x() + (x - width / 2) * scale * unit, middle.y() - (y - height / 2) * scale * unit
@@ -433,19 +465,6 @@ class _RoundButton(_Grows, QtWidgets.QAbstractButton):
             return
         painter.setOpacity(self.fade)
         frame = _sprite(self.sprites, "pic_chuangjue_xuanzhong") if self.isChecked() else None
-        if self.bare_swatch and self.color is not None:  # as the skin tones: no disc or ring until pointed at
-            painter.setPen(QtCore.Qt.PenStyle.NoPen)
-            painter.setBrush(QtGui.QColor(self.color))
-            painter.drawEllipse(circle.adjusted(3 * d, 3 * d, -3 * d, -3 * d))
-            if self.underMouse() or (self.isChecked() and frame is None):
-                painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
-                active = self.isChecked() and frame is None
-                painter.setPen(QtGui.QPen(QtGui.QColor(GOLD if active else "#9c8355"), 2.4 if active else 1.2))
-                painter.drawEllipse(circle.adjusted(1, 1, -1, -1))
-            if frame is not None:
-                painter.drawPixmap(QtCore.QRectF(self.rect()), frame, QtCore.QRectF(frame.rect()))
-            painter.end()
-            return
         _draw_round(painter, circle, self.sprites, self.isChecked() and frame is None, self.underMouse())
         if self.color is not None:
             painter.setPen(QtCore.Qt.PenStyle.NoPen)
@@ -475,9 +494,12 @@ class _RoundButton(_Grows, QtWidgets.QAbstractButton):
 
 
 class _SwatchPopup(QtWidgets.QFrame):
-    """Every dye of a hair colour list as round swatches; a click picks it. Boxed like the Layers panel."""
+    """Every dye of a hair colour list as the column's seals; a click picks it. Boxed like the Layers panel."""
 
-    def __init__(self, parent, combo: QtWidgets.QComboBox, sprites, first_tip: str):
+    SCALE = 0.75  # of the column's seals, so that all of them fit
+
+    def __init__(self, parent, combo: QtWidgets.QComboBox, sprites, first_tip: str, seal):
+        """seal(rgb): a dye's picture."""
         super().__init__(
             parent,
             QtCore.Qt.WindowType.Popup
@@ -496,16 +518,11 @@ class _SwatchPopup(QtWidgets.QFrame):
         columns = 7
         for row in range(combo.count()):
             rgb = combo.itemData(row)
-            button = _RoundButton(
-                first_tip if rgb is None else combo.itemText(row),
-                sprites,
-                46,
-                sprite="pic_chuangjue_wu" if rgb is None else None,
-                text="—" if rgb is None else "",
-            )
+            button = _RoundButton(first_tip if rgb is None else combo.itemText(row), sprites, 46, text="")
+            button.dye, button.dye_scale = "original" if rgb is None else "seal", self.SCALE
             if rgb is not None:
-                button.color = hex_color(rgb)
-                button.bare_swatch = True
+                button.color, button.seal = hex_color(rgb), seal(rgb)
+            button.rescale()
             button.setCheckable(True)
             button.setChecked(row == combo.currentIndex())
             button.clicked.connect(lambda _checked=False, row=row: (combo.setCurrentIndex(row), self.close()))
@@ -525,3 +542,65 @@ class _SwatchPopup(QtWidgets.QFrame):
             self._box = (art, _tall_box(art, self.size()))
         for _ in range(2):  # the same doubling as the Layers panel's, so the two boxes match
             painter.drawPixmap(0, 0, self._box[1])
+
+
+TAILOR_ICON = "icon_rukou_shizhuangranse"  # the game's way into the tailor (qte_icon), kept in data/creator/tailor
+TAILOR_BAND = "pic_tailor_entry_band"  # the dark band behind its words, kept beside it
+
+
+class TailorEntry(_Grows, QtWidgets.QAbstractButton):
+    """
+    The way into the tailor, as the game's prompt: its spool icon and "Alice's Attire Alterations" beside it in two
+    lines. Shown while the worn outfit can be dyed; grows when pointed at as the other buttons.
+    """
+
+    ICON, TEXT_WIDTH, GAP = 84, 190, 2  # in the window's units (gu); the spool fills about half its picture
+
+    def __init__(self, sprites, fonts, parent=None):
+        super().__init__(parent)
+        self.sprites, self.fonts = sprites, fonts or {}
+        self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_Hover)
+        self.setAccessibleName(tr("Alice's Attire Alterations"))
+        self.set_grows(self.update)
+        self.rescale()
+
+    def _font(self) -> QtGui.QFont:
+        font = QtGui.QFont(self.fonts.get("body") or self.font().family())  # the game's plain serif, as its prompt
+        font.setPixelSize(max(9, gu(24)))
+        return font
+
+    def rescale(self):
+        self.setFixedSize(gu(self.ICON * 1.1 + self.GAP + self.TEXT_WIDTH), gu(self.ICON * 1.1))
+        self.update()
+
+    def paintEvent(self, _event):
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
+        grown = self.grown()
+        side = gu(self.ICON) * grown
+        middle = QtCore.QPointF(gu(self.ICON * 0.55), self.height() / 2)
+        band = _sprite(self.sprites, TAILOR_BAND)
+        if band is not None:  # behind the spool and the words, its ends fading out
+            high = gu(self.ICON * 0.86) * grown
+            painter.drawPixmap(QtCore.QRectF(middle.x() - side * 0.2, middle.y() - high / 2,
+                                             self.width() - middle.x() + side * 0.2, high),
+                               band, QtCore.QRectF(band.rect()))
+        icon = _sprite(self.sprites, TAILOR_ICON)
+        if icon is not None:
+            painter.drawPixmap(QtCore.QRectF(middle.x() - side / 2, middle.y() - side / 2, side, side), icon,
+                               QtCore.QRectF(icon.rect()))
+        painter.translate(middle.x() + gu(self.ICON * 0.55 + self.GAP), middle.y())
+        painter.scale(grown, grown)
+        font = self._font()
+        painter.setFont(font)
+        box = QtCore.QRectF(0, -self.height() / 2 / grown, gu(self.TEXT_WIDTH), self.height() / grown)
+        flags = int(QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter
+                    | QtCore.Qt.TextFlag.TextWordWrap)
+        text = tr("Alice's Attire Alterations")
+        painter.setPen(QtGui.QColor(0, 0, 0, 150))  # the game's soft shadow under the words
+        painter.drawText(box.translated(0, max(1, gu(1.5))), flags, text)
+        painter.setPen(QtGui.QColor("#efe3c6"))
+        painter.drawText(box, flags, text)
+        painter.end()

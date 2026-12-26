@@ -1,11 +1,10 @@
 """
-The Main Character Creator's Favourite book: looks saved by name and put back on, as the game's costume collection
-(ui/storeroom/AStoreroomCollectionPanel), but kept locally in the settings instead of on the game's server.
+The Creator's Favourite book: looks saved by name and put back on, as the game's costume collection
+(ui/storeroom/AStoreroomCollectionPanel), but kept in the settings.
 
-The book is drawn from the game's own layout (storeroom_wardrobe_collocation_panel): the look list on the left, two
-pages of slots (clothes and accessories, then face and makeup) around the character, and the game's open, page-turn
-and close animations (its "in", "handoff", "handoff_2/3" and "out1/2" timelines, 60 frames a second, with their
-own easing: fades are mostly straight, moves mostly cubic out).
+Drawn from the game's layout (storeroom_wardrobe_collocation_panel): the look list on the left, two pages of slots
+round the character, and its timelines ("in", "handoff", "handoff_2/3", "out1/2"; 60 frames a second, with their own
+easing).
 """
 
 from __future__ import annotations
@@ -25,10 +24,9 @@ from gui.widgets.face_makeup_widgets import COLOURS_ROLE, GOLD, ICON_ROLE, TEXTU
 SETTING = "creator.favourite_looks"
 # The list of looks (the layout's ScrollView): its top, how much of it shows and how much each look takes, in game units
 LIST_TOP, LIST_SHOWN, LIST_LOOK = 283, 500, 88
-# Each page's slots, from the game's layout (game units, y up): where the slot sits in the page (bottom left), its
-# label, the Creator's list it shows, its empty picture, then inside the slot: the empty marker's centre, the empty
-# picture's offset and size from it, the item icon's centre and box, the title's anchor, and whether the title reads
-# from the left (slots with their picture on the left)
+# Each page's slots, from the game's layout (game units, y up): its place in the page, label, the Creator's list it
+# shows, its empty picture; inside it the marker's centre, the empty picture's offset and size, the icon's centre and
+# box, the title's anchor, and whether the title reads from the left
 PAGES = (
     (
         ((42.7, 440.8), "Hat", ("wardrobe", "hat"), "pic_dapei_kong_maozi",
@@ -82,15 +80,13 @@ POPUPS = {
         "close": (479, 310),
     },
 }
-# How a popup opens and closes, from the same layouts' timelines (60 frames a second, straight tweens). "in" (frames
-# 5-35): node_popup scales up from "start" over 5-25 and fades in over 5-15; on it the torn paper spr_bg (at "scrap":
-# centre, scale) steps through common_window_big_00296-00318 every 2 frames from 5, shown from 6 and gone by 27-35;
-# the paper, its texture and light fade in over 15-30, the title and the close mark over 20-30; the contents
-# (node_content) scale up from 0.3 over 5-25 and fade in over 15-35. "out" (80-95): it all fades away; the game's delete
-# question fades so, its Rename closes at once
+# How a popup opens and closes, from the layouts' timelines (60 frames a second). "in" (frames 5-35): node_popup scales
+# up over 5-25, the torn paper steps every 2 frames, then paper, title and contents fade in. "out" (80-95): it all
+# fades; Rename closes at once
 for _size, _start, _scrap in (("min", 0.3, (-0.81, 16.48, 2.331, 2.3777)), ("max", 0.25, (1.0, 24.0, 3.647, 3.645))):
     POPUPS[_size].update(start=_start, scrap=_scrap)
 POPUP_IN, POPUP_OUT = 35, 15  # frames until a popup is open, and a closing one has gone
+POPUP_STEP = 3.0  # the most frames an opening popup moves on at once: a late picture slows it, and never skips the paper
 BUTTON = (156, 68)  # the game's common button (com_button_normal_comm_4)
 CONFIRM_PIECES = (  # the Replace popup's column of pieces, as the game's
     (("hair",), "Hair"),
@@ -193,7 +189,22 @@ def capture(dialog) -> dict:
         "flipped": sorted(dialog.flipped),
         "pose": None if dialog._is_change_pose(dialog.pose.currentData()) else dialog.pose.currentData(),
         "body_size": 2 if body_size_adult() else 1,
+        **({"all_catalogues": True} if getattr(dialog, "all_catalogues", False) else {}),
+        **({"body_shape": dict(shape)} if (shape := dialog._body_shape()) else {}),  # pylint: disable=protected-access
+        **({"outfit_dyes": dyes} if (dyes := _worn_dyes(dialog)) else {}),
     }
+
+
+def _worn_dyes(dialog) -> dict:
+    """The dyes of the worn outfits, as saved looks keep them ({outfit_dye_key: {slot: [colour, up, down]}})."""
+    from core.npk import outfit_dye
+    from gui.widgets.face_makeup_data import outfit_dye_key
+
+    dyes = getattr(dialog, "outfit_dyes", None)
+    if not dyes:
+        return {}
+    worn = {outfit_dye_key(dialog.library, path, texture) for path, texture, _sockets in dialog.wardrobe_choices()}
+    return {key: outfit_dye.saved(colours) for key, colours in dyes.items() if key in worn and colours}
 
 
 def wear(dialog, state: dict) -> bool:
@@ -203,6 +214,8 @@ def wear(dialog, state: dict) -> bool:
     """
     if not state.get("face") or not _select(dialog.face, state["face"]):
         return False
+    if state.get("all_catalogues") and not getattr(dialog, "all_catalogues", False):
+        dialog._all_toggled(True)  # non-binary: its pieces of the other list are in the lists then
     _select_or_none(dialog.shape, state.get("shape"))
     if state.get("skin") is not None:
         _select(dialog.skin, state["skin"])
@@ -231,6 +244,10 @@ def wear(dialog, state: dict) -> bool:
         dialog._flips_changed()  # pylint: disable=protected-access
     pose = state.get("pose")  # an outfit's change pose is a switch (Cautious Camouflage): its result is in flipped
     _select_or_none(dialog.pose, None if dialog._is_change_pose(pose) else pose)
+    if hasattr(dialog, "set_body_shape"):
+        dialog.set_body_shape(state.get("body_shape") or {})
+    if hasattr(dialog, "set_outfit_dyes"):
+        dialog.set_outfit_dyes(state.get("outfit_dyes") or {})
     size = state.get("body_size")
     if size in (1, 2) and size != getattr(dialog.size_button, "number", size):
         dialog._size_clicked(size - 1)  # pylint: disable=protected-access
@@ -313,9 +330,8 @@ def _grid(height: int, width: int):
 
 def page_curl(texture: np.ndarray, ramp: float, alpha: float) -> np.ndarray:
     """
-    The page shader (page03_01) on a texture (float RGBA, 0-1, straight alpha), both its sides being the page's own
-    picture as the book sets it: the RGBA it draws, the same size, colour already weighted by its alpha as the shader
-    writes it. Names follow the shader's.
+    The page shader (page03_01) on a texture (float RGBA, 0-1, straight alpha), both sides being the page's picture:
+    the RGBA it draws, colour already weighted by its alpha. Names follow the shader's.
     """
     height, width = texture.shape[:2]
     flat = texture.reshape(-1, 4)
@@ -422,9 +438,12 @@ class FavouritesBook(QtWidgets.QWidget):
         self._loading.setInterval(50)
         self._loading.timeout.connect(self._check_loaded)
         self._toast, self._toast_clock = "", QtCore.QElapsedTimer()
-        self._popup_clock = QtCore.QElapsedTimer()  # since the popup asking opened
+        self._popup_clock = QtCore.QElapsedTimer()  # since the opening popup last moved on
+        self._popup_at = float(POPUP_IN)  # the frame of its "in" timeline the popup is at
+        self._opening = None  # the opening popup's pictures, made once: (what they were made for, pictures)
         self._popup_spec = None  # while one opens: the frame its kind asks for, drawn in layers
         self._closing = None  # a popup fading away: (its popup, its clock)
+        self._closing_picture = None  # that popup, drawn once
         self._timer = QtCore.QTimer(self)
         self._timer.setInterval(16)
         self._timer.timeout.connect(self._tick)
@@ -466,30 +485,45 @@ class FavouritesBook(QtWidgets.QWidget):
         return self._frames() >= lengths.get(self._mode, 0)
 
     def _popup_frames(self) -> float:
-        """Frames of the popup's "in" timeline shown so far (it starts at 5)."""
-        return 5 + self._popup_clock.elapsed() / 1000.0 * FPS if self._popup_clock.isValid() else POPUP_IN
+        """The frame of the popup's "in" timeline it is at (it starts at 5)."""
+        return self._popup_at
+
+    def _popup_opening(self) -> bool:
+        return self._popup is not None and self._popup_frames() < POPUP_IN
+
+    def _move_popup(self):
+        """Move the opening popup on by the time that went by, a few frames at most."""
+        if self._popup_opening():
+            passed = self._popup_clock.restart() / 1000.0 * FPS
+            self._popup_at = min(float(POPUP_IN), self._popup_at + min(POPUP_STEP, passed))
 
     def _popup_moving(self) -> bool:
-        return (self._popup is not None and self._popup_frames() < POPUP_IN) or self._closing is not None
+        return self._popup_opening() or self._closing is not None
 
     def _open_popup(self, popup):
         """Ask with the game's popup, unfolding as the game's does."""
         self._popup = popup
-        self._closing = None
+        self._closing = self._opening = None
+        self._popup_at = 5.0
         self._popup_clock.restart()
         self._timer.start()
 
     def _close_popup(self):
         """Put the popup away: the delete question fades out (the game's "out"), the others go at once."""
-        popup, self._popup = self._popup, None
+        popup, self._popup, self._opening = self._popup, None, None
         if popup is not None and popup["kind"] == "delete":
             clock = QtCore.QElapsedTimer()
             clock.start()
             self._closing = (popup, clock)
+            self._closing_picture = None
             self._timer.start()
         return popup
 
     def _tick(self):
+        self._move_popup()
+        if self._popup_opening() and self._done() and not self._toast and self._opening is not None:
+            self.update(self._popup_bounds().toAlignedRect())  # nothing else in the window changes
+            return
         if self._done() and not self._toast and not self._popup_moving():
             self._timer.stop()
             if self._mode == "out":
@@ -551,8 +585,7 @@ class FavouritesBook(QtWidgets.QWidget):
     def _zoom(self) -> float:
         """
         The camera: the whole character on the clothes page (0), the cowboy shot on the face page (1). The game has a
-        character with its own still camera on each page: turning to the face page shows the second as the first goes
-        (frame 10); turning back, the second stays over the first until it has faded (frame 15).
+        character with a still camera per page: the second shows from frame 10, and turning back stays until 15.
         """
         if self._popup is not None:
             return 0.0
@@ -600,10 +633,12 @@ class FavouritesBook(QtWidgets.QWidget):
         shown = []
         for slot, (state, box, animated) in wanted.items():
             if slot not in self._scenes:
+                if self._popup_opening():  # it loads once the popup is open: loading makes the opening stutter
+                    continue
                 self._load_character(slot, state)
             if self._scenes[slot].ready:
                 shown.append((slot, box, animated))
-        if self._popup is not None and self._popup["kind"] == "replace" and self._popup_frames() < POPUP_IN:
+        if self._popup_opening() and self._popup["kind"] == "replace":
             for slot, _box, _animated in shown:  # they fade in on the Replace popup once it has opened
                 if slot in self._views:
                     self._views[slot].hide()
@@ -772,6 +807,18 @@ class FavouritesBook(QtWidgets.QWidget):
     def _paint(self, painter):
         painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
         painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
+        if self._popup_opening():
+            self._draw_popup_opening(painter, self._selected_look(), self._popup_frames())
+            return
+        self._paint_book(painter)
+        look = self._selected_look()
+        if self._popup is not None:
+            self._draw_popup(painter, look)
+        else:
+            self._edit.hide()
+            self._draw_popup_closing(painter, look)
+
+    def _paint_book(self, painter):
         frame = self._frames() + 5 if self._mode == "in" else 1000.0
         handoff = self._frames() + 100 if self._mode == "handoff" else None
         out = self._frames() if self._mode == "out" else 0.0
@@ -783,10 +830,8 @@ class FavouritesBook(QtWidgets.QWidget):
             page_closing = buttons_closing = 1 - _linear(out, 0, 15)
         painter.fillRect(self.rect(), QtGui.QColor(0, 0, 0, 60))  # the game's dark layer has no animation
         self._hits = []
-        # the pages, in the layout's order, each through the game's page shader on its timeline: the back sheet
-        # (curling in over frames 5-45), the paper, then the page's picture (curling in over 10-50; again, after a
-        # fade, when another look is picked; the castle on the clothes page, the shop on the makeup page, one fading
-        # over the other on a turn). Each also settles from 106 % to 100 %.
+        # the pages, in the layout's order, each through the page shader: the back sheet (frames 5-45), the paper, then
+        # the page's picture (10-50; again when another look is picked). Each also settles from 106 % to 100 %.
         grow = 1.06 - 0.06 * _cubic(frame, 5, 50)
         sheet = self._box(40, -8.7, 1092 * grow, 676 * grow)
         ramp, page_alpha = _ramp(frame, 5, 45), _linear(frame, 5, 20)
@@ -825,13 +870,6 @@ class FavouritesBook(QtWidgets.QWidget):
             rise = 80 * (1 - _cubic(frame, 20, 45) + _cubic(out, 0, 20))
             self._draw_side_tools(painter, _linear(frame, 20, 35) * (1 - _linear(out, 0, 10)), rise)
         self._draw_toast(painter, closing)
-        if self._popup is not None and self._popup_frames() < POPUP_IN:
-            self._draw_popup_opening(painter, look, self._popup_frames())
-        elif self._popup is not None:
-            self._draw_popup(painter, look)
-        else:
-            self._edit.hide()
-            self._draw_popup_closing(painter, look)
 
     def _draw_loading(self, painter, closing):
         scene = self._scenes.get("look")
@@ -961,11 +999,20 @@ class FavouritesBook(QtWidgets.QWidget):
     def _draw_pixmap(self, painter, pixmap, rect):
         painter.drawPixmap(rect, pixmap, QtCore.QRectF(pixmap.rect()))
 
-    def _layer(self, draw) -> QtGui.QImage:
-        """What draw(painter) paints, on its own see-through picture the size of the book (to fade it as one)."""
+    def _popup_bounds(self) -> QtCore.QRectF:
+        """The part of the window a popup takes, its close mark included."""
+        width, height, y = POPUPS["max" if self._popup is not None and self._popup["kind"] == "replace" else "min"]["paper"]
+        return self._box(0, y, width + 80, height + 80)
+
+    def _layer(self, draw, box=None) -> tuple:
+        """
+        What draw(painter) paints in box (all of the book), on a see-through picture of its own (to fade it as one):
+        (the picture, where it goes).
+        """
         ratio = self.devicePixelRatioF()
+        box = (QtCore.QRectF(self.rect()) if box is None else box).toAlignedRect()
         image = QtGui.QImage(
-            max(1, round(self.width() * ratio)), max(1, round(self.height() * ratio)),
+            max(1, round(box.width() * ratio)), max(1, round(box.height() * ratio)),
             QtGui.QImage.Format.Format_ARGB32_Premultiplied,
         )
         image.setDevicePixelRatio(ratio)
@@ -973,54 +1020,83 @@ class FavouritesBook(QtWidgets.QWidget):
         painter = QtGui.QPainter(image)
         painter.setRenderHints(QtGui.QPainter.RenderHint.Antialiasing | QtGui.QPainter.RenderHint.SmoothPixmapTransform
                                | QtGui.QPainter.RenderHint.TextAntialiasing)
+        painter.translate(-box.topLeft())
         try:
             draw(painter)
         finally:
             painter.end()
-        return image
+        return image, QtCore.QPointF(box.topLeft())
 
-    def _put_layer(self, painter, image, opacity, scale=1.0):
-        """A layer, at opacity, scaled by scale about the window's centre (the popup's own centre)."""
-        if opacity <= 0:
-            return
+    def _scale_popup(self, painter, scale):
         centre = self._box(0, 0, 0, 0).center()
-        painter.save()
         painter.translate(centre)
         painter.scale(scale, scale)
         painter.translate(-centre)
+
+    def _put_layer(self, painter, layer, opacity, scale=1.0):
+        if opacity <= 0:
+            return
+        painter.save()
+        self._scale_popup(painter, scale)
         painter.setOpacity(opacity)
-        painter.drawImage(QtCore.QPointF(0, 0), image)
+        painter.drawImage(layer[1], layer[0])
         painter.restore()
 
-    def _draw_popup_opening(self, painter, look, frame):
+    def _opening_pictures(self, look, frame) -> dict:
         """
-        The popup unfolding, as the game's "in" (POPUP_IN): the torn paper growing and the window scaling up over it,
-        its paper, then its title and close mark, fading in; the contents scaling up with it. Its text box shows
-        once the contents are full size.
+        What the opening popup is put together from, made once: the book behind, the paper, title and close mark, the
+        contents (again when its text box takes over from the drawn text).
         """
+        text = self._popup["kind"] in ("name", "rename") and frame < 25
+        key = (self.size(), self.devicePixelRatioF(), text)
+        if self._opening is not None and self._opening[0] == key:
+            return self._opening[1]
+        bounds = self._popup_bounds()
+        made = {}
+        if self._opening is not None and self._opening[0][:2] == key[:2]:
+            made["book"] = self._opening[1]["book"]
+        else:
+            made["book"] = self._layer(self._paint_book)
         self._popup_spec = {}
         try:
-            content = self._layer(lambda layer: self._draw_popup(layer, look, frame))
+            made["content"] = self._layer(lambda layer: self._draw_popup(layer, look, frame), bounds)
             spec = self._popup_spec
         finally:
             self._popup_spec = None
-        size = spec.get("size") or "min"
+        size = made["size"] = spec.get("size") or "min"
         hits = self._hits
-        paper = self._layer(lambda layer: self._popup_paper(layer, size))
-        title = self._layer(lambda layer: self._popup_title(layer, size, spec.get("title")))
-        self._hits = hits + self._hits
+        made["paper"] = self._layer(lambda layer: self._popup_paper(layer, size), bounds)
+        made["title"] = self._layer(lambda layer: self._popup_title(layer, size, spec.get("title")), bounds)
+        made["hits"] = hits  # the close mark's was added to them
+        self._opening = (key, made)
+        return made
+
+    def _draw_popup_opening(self, painter, look, frame):
+        """
+        The popup unfolding, as the game's "in" (POPUP_IN): the torn paper growing, the window scaling up over it, its
+        parts fading in. Its text box shows once the contents are full size.
+        """
+        made = self._opening_pictures(look, frame)
+        self._hits = list(made["hits"])
+        if self._toast:
+            self._paint_book(painter)
+            self._hits = list(made["hits"])
+        else:
+            self._put_layer(painter, made["book"], 1.0)
         painter.fillRect(self.rect(), QtGui.QColor(0, 0, 0, 110))
-        popup = POPUPS[size]
+        popup = POPUPS[made["size"]]
         grow = popup["start"] + (1 - popup["start"]) * _linear(frame, 5, 25)
         shown = _linear(frame, 5, 15)
         step = min(11, max(0, int((frame - 5) // 2)))
         x, y, across, down = popup["scrap"]
-        scrap = self._layer(lambda layer: self._draw(
-            layer, f"common_window_big_{296 + 2 * step:05d}", self._box(x, y, 312 * across, 192 * down)))
-        self._put_layer(painter, scrap, shown * _linear(frame, 5, 6) * (1 - _linear(frame, 27, 35)), grow)
-        self._put_layer(painter, paper, shown * _linear(frame, 15, 30), grow)
-        self._put_layer(painter, title, shown * _linear(frame, 20, 30), grow)
-        self._put_layer(painter, content, _linear(frame, 15, 35), 0.3 + 0.7 * _linear(frame, 5, 25))
+        painter.save()
+        self._scale_popup(painter, grow)
+        self._draw(painter, f"common_window_big_{296 + 2 * step:05d}", self._box(x, y, 312 * across, 192 * down),
+                   shown * _linear(frame, 5, 6) * (1 - _linear(frame, 27, 35)))
+        painter.restore()
+        self._put_layer(painter, made["paper"], shown * _linear(frame, 15, 30), grow)
+        self._put_layer(painter, made["title"], shown * _linear(frame, 20, 30), grow)
+        self._put_layer(painter, made["content"], _linear(frame, 15, 35), 0.3 + 0.7 * _linear(frame, 5, 25))
 
     def _draw_popup_closing(self, painter, look):
         """A popup that was put away fading out (the game's "out", POPUP_OUT frames), with nothing to click."""
@@ -1031,12 +1107,13 @@ class FavouritesBook(QtWidgets.QWidget):
         if frame >= POPUP_OUT:
             self._closing = None
             return
-        hits, self._popup = self._hits, popup
-        try:
-            image = self._layer(lambda layer: self._draw_popup(layer, look))
-        finally:
-            self._popup, self._hits = None, hits
-        self._put_layer(painter, image, 1 - frame / POPUP_OUT)
+        if self._closing_picture is None or self._closing_picture[0].size() != self.size() * self.devicePixelRatioF():
+            hits, self._popup = self._hits, popup
+            try:
+                self._closing_picture = self._layer(lambda layer: self._draw_popup(layer, look))
+            finally:
+                self._popup, self._hits = None, hits
+        self._put_layer(painter, self._closing_picture, 1 - frame / POPUP_OUT)
 
     def _draw_popup(self, painter, look, opening=None):
         """The popup asking; opening: the frame it is at while it unfolds (its text box isn't shown yet)."""
@@ -1080,9 +1157,8 @@ class FavouritesBook(QtWidgets.QWidget):
 
     def _draw_replace(self, painter, look):
         """
-        The game's Replace popup (a_storeroom_wardrobe_replace_panel): the saved look on the left, the arrow, the new
-        one on the right in its glowing frame; each with its pieces' icons down the side (and their names until its
-        character has loaded).
+        The game's Replace popup (a_storeroom_wardrobe_replace_panel): the saved look, the arrow, the new one in its
+        glowing frame; each with its pieces' icons down the side (and names until its character has loaded).
         """
         self._popup_frame(painter, "max", "Replace look")
         for slot, state, x, frame in (

@@ -1,10 +1,9 @@
 """
-The game's painted stages for the Creator's 3D view: a room that is one flat picture. Each comes from its own scene
-file: where the picture is, how bright the light is and the shadow on the floor.
+The game's painted stages for the Creator's 3D view: a room that is one flat picture, placed, lit and shadowed as its
+own scene file says.
 
-The camera moves as the game's does in front of such a stage. Dragging turns the character, never the room, and
-zooming brings both closer, the character faster than the room behind it. It is the camera that goes round the
-character (its light and poses need no change), and the room goes round with it, so that it always faces the camera.
+As in the game, dragging turns the character, never the room, and zooming brings the character closer faster than the
+room. It is the camera that goes round the character, and the room with it, always facing it.
 """
 
 from __future__ import annotations
@@ -107,9 +106,8 @@ def load_worker(index, key: str, signals) -> None:
 
 class StageCamera:
     """
-    The camera in front of a flat stage: level, with the character straight ahead. Far off, its height follows its
-    distance, so that the feet stay at one place on the painted floor. Closer than the whole character, it rises
-    towards the face, or lower by `lift`.
+    The camera in front of a flat stage: level, the character straight ahead. Far off, its height follows its
+    distance, so the feet stay in place on the painted floor; closer, it rises towards the face, or lower by `lift`.
     """
 
     FOOT_SLOPE = 0.34  # the camera's height for each unit of distance: the feet are near the view's lower edge

@@ -5,6 +5,8 @@ picked tiles' halo layer, the empty-list crest, drag scrolling and the game's li
 
 from __future__ import annotations
 
+import functools
+
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from core.language import current, shown, tr
@@ -119,6 +121,7 @@ class _EmptyNote(QtWidgets.QWidget):
     def __init__(self, sprites, parent):
         super().__init__(parent)
         self.sprites = sprites
+        self.text = tr("Loading...")
         self.top = 0  # never above this (the first row, whose "None" tile always stays)
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         parent.installEventFilter(self)
@@ -159,7 +162,7 @@ class _EmptyNote(QtWidgets.QWidget):
                 | QtCore.Qt.AlignmentFlag.AlignTop
                 | QtCore.Qt.TextFlag.TextWordWrap
             ),
-            tr("Nothing here matches the search or the Filter."),
+            self.text,
         )
 
 
@@ -259,12 +262,8 @@ class _Tiles(QtWidgets.QListView):
     pointed = None  # the row whose icon grows, while the mouse is on it
     halo_layer = None
 
-    def __init__(self, combo: QtWidgets.QComboBox, sprites):
-        super().__init__()
-        self.combo = combo
-        self._filter = ""
-        self.setObjectName("creatorTiles")
-        self.setModel(combo.model())
+    def _set_up_grid(self, sprites) -> None:
+        """The game's tile grid: round tiles, wrapping, fixed size steps, no scroll bars (dragged instead)."""
         self.setViewMode(QtWidgets.QListView.ViewMode.IconMode)
         self.setResizeMode(QtWidgets.QListView.ResizeMode.Adjust)
         self.setMovement(QtWidgets.QListView.Movement.Static)
@@ -278,6 +277,14 @@ class _Tiles(QtWidgets.QListView):
         self.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
         self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed)
+
+    def __init__(self, combo: QtWidgets.QComboBox, sprites):
+        super().__init__()
+        self.combo = combo
+        self._filter = ""
+        self.setObjectName("creatorTiles")
+        self.setModel(combo.model())
+        self._set_up_grid(sprites)
         self.clicked.connect(lambda index: self.combo.setCurrentIndex(index.row()))
         combo.currentIndexChanged.connect(self._sync)
         model = combo.model()
@@ -437,20 +444,22 @@ class _Tiles(QtWidgets.QListView):
     def apply_filter(self, text: str):
         """Only the tiles whose name or file contains text and that pass the Filter ("None" always stays)."""
         self._filter = text.strip().lower()
-        model = self.model()
-        passes = self.item_filter
-        for row in range(model.rowCount()):
-            index = model.index(row, 0)
-            # the "None" tile always stays; a list whose first tile is a real item (the faces) filters it too
-            keep = (
-                row == 0 and getattr(self, "keep_first", True) and index.data(QtCore.Qt.ItemDataRole.UserRole) is None
-            )
-            shown = keep or passes is None or passes(index)
-            if shown and self._filter and not keep:
-                words = (index.data(), index.data(LOCAL_ROLE), index.data(QtCore.Qt.ItemDataRole.UserRole))
-                haystack = " ".join(str(word) for word in words if word).lower()  # found in either language
-                shown = self._filter in haystack
-            self.setRowHidden(row, not shown)
+        for row in range(self.model().rowCount()):
+            self._filter_row(row)
+        self._filtered()
+
+    def _filter_row(self, row: int):
+        index, passes = self.model().index(row, 0), self.item_filter
+        # the "None" tile always stays; a list whose first tile is a real item (the faces) filters it too
+        keep = row == 0 and getattr(self, "keep_first", True) and index.data(QtCore.Qt.ItemDataRole.UserRole) is None
+        shown = keep or passes is None or passes(index)
+        if shown and self._filter and not keep:
+            words = (index.data(), index.data(LOCAL_ROLE), index.data(QtCore.Qt.ItemDataRole.UserRole))
+            haystack = " ".join(str(word) for word in words if word).lower()  # found in either language
+            shown = self._filter in haystack
+        self.setRowHidden(row, not shown)
+
+    def _filtered(self):
         self._fit()
         recheck = getattr(self.window(), "queue_empty_note", None)  # the crest follows a list that fills later
         if recheck is not None:
@@ -492,78 +501,108 @@ class _AllTiles(_Tiles):
     def __init__(self, sources, sprites):
         QtWidgets.QListView.__init__(self)
         self.sources = sources  # [(combo, can be taken off)]
+        self.last_combo = None
         self._filter = ""
         self.setObjectName("creatorTiles")
         self.item_model = QtGui.QStandardItemModel(self)
         self.setModel(self.item_model)
-        self.setViewMode(QtWidgets.QListView.ViewMode.IconMode)
-        self.setResizeMode(QtWidgets.QListView.ResizeMode.Adjust)
-        self.setMovement(QtWidgets.QListView.Movement.Static)
-        self.setWrapping(True)
-        self.setUniformItemSizes(True)
-        self.setGridSize(tile_size())
-        self.setSpacing(0)
-        self.setMouseTracking(True)
-        self.setItemDelegate(_RoundTileDelegate(self, sprites))
+        self._set_up_grid(sprites)
         self.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.NoSelection)
-        self.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed)
         self.clicked.connect(self._clicked)
         self._start_halo(sprites)
         self._pending = False
-        for combo, _optional in sources:
-            combo.currentIndexChanged.connect(self.schedule)
+        self._all_changed = True  # the lists themselves changed: every tile is made again
+        self._changed: set = set()  # (source number, row) of single tiles that did
+        self._entries: list = []  # (source number, row, chosen) of each tile
+        for number, (combo, _optional) in enumerate(sources):
+            combo.currentIndexChanged.connect(self._queue)
             model = combo.model()
-            for signal in (
-                model.rowsInserted,
-                model.rowsRemoved,
-                model.modelReset,
-                model.dataChanged,
-                model.layoutChanged,
-            ):
+            for signal in (model.rowsInserted, model.rowsRemoved, model.modelReset, model.layoutChanged):
                 signal.connect(self.schedule)
+            model.dataChanged.connect(functools.partial(self._tiles_changed, number))
         self.rebuild()
 
     def schedule(self, *_args):
+        """Make every tile again, soon."""
+        self._all_changed = True
+        self._queue()
+
+    def tiles_changed(self):
+        """Single tiles of the lists got their pictures: those are shown, soon."""
+        self._queue()
+
+    def _tiles_changed(self, number, first, last, *_roles):
+        self._changed.update((number, row) for row in range(first.row(), last.row() + 1))
+        self._queue()
+
+    def _queue(self, *_args):
         if not self._pending:
             self._pending = True
-            QtCore.QTimer.singleShot(0, self.rebuild)
+            QtCore.QTimer.singleShot(0, self._catch_up)
 
     def rebuild(self):
+        self._all_changed = True
+        self._catch_up()
+
+    def _catch_up(self):
+        """
+        Show what the lists hold and what is worn now. Putting something on moves a few tiles: only those are made
+        again, unless the lists themselves changed.
+        """
         self._pending = False
+        everything, self._all_changed = self._all_changed, False
+        changed, self._changed = self._changed, set()
         worn, rest = [], []
         for number, (combo, _optional) in enumerate(self.sources):
             current = combo.currentIndex()
             for row in range(combo.count()):
-                data = combo.itemData(row)
-                if data is None:
+                if combo.itemData(row) is None:
                     continue  # the "None" tiles stay on their own pages
-                (worn if row == current else rest).append((number, row, combo, data))
+                (worn if row == current else rest).append((number, row, row == current))
         # Filled through the model's own indexes, never Python-made QStandardItems: those stay registered with
         # PySide after clear() frees them, and an event Qt later puts at the same address arrives as a stale
         # QStandardItem (that crashed the app on face changes, which rebuild this grid)
         model = self.item_model
-        entries = [(True, e) for e in worn] + [(False, e) for e in rest]
+        entries, before = worn + rest, self._entries
+        self._entries = entries
         self._worn_rows = len(worn)  # the chosen tiles come first (chosen_rows, asked several times a second)
-        model.clear()
-        model.setColumnCount(1)
-        model.setRowCount(len(entries))
-        display, decoration = QtCore.Qt.ItemDataRole.DisplayRole, QtCore.Qt.ItemDataRole.DecorationRole
-        for position, (chosen, (number, row, combo, data)) in enumerate(entries):
-            index = model.index(position, 0)
-            model.setData(index, combo.itemText(row), display)
-            model.setData(index, combo.itemData(row, LOCAL_ROLE), LOCAL_ROLE)
-            icon = combo.itemIcon(row)
-            if not icon.isNull():
-                model.setData(index, icon, decoration)
-            model.setData(index, data if isinstance(data, str) else str(data), QtCore.Qt.ItemDataRole.UserRole)
-            model.setData(index, (number, row, chosen), SOURCE_ROLE)
-            model.setData(index, combo.itemData(row, RARITY_ROLE), RARITY_ROLE)
-            model.setData(index, combo.itemData(row, TRAIT_ROLE), TRAIT_ROLE)
-            model.setData(index, combo.itemData(row, TAGS_ROLE), TAGS_ROLE)
-        self.apply_filter(self._filter)
+        if everything or len(entries) != len(before):
+            model.clear()
+            model.setColumnCount(1)
+            model.setRowCount(len(entries))
+            for position in range(len(entries)):
+                self._fill(position)
+            self.apply_filter(self._filter)
+            return
+        kept = set(entries)
+        for position in [at for at, entry in enumerate(before) if entry not in kept][::-1]:
+            model.removeRow(position)
+        before = [entry for entry in before if entry in kept]
+        for position, entry in enumerate(entries):  # both in the same order, but for the tiles missing here
+            new = position >= len(before) or before[position] != entry
+            if new:
+                model.insertRow(position)
+                before.insert(position, entry)
+            if new or entry[:2] in changed:
+                self._fill(position)
+                self._filter_row(position)
+        self._filtered()
+
+    def _fill(self, position: int):
+        """What the tile at a place in the grid shows and stands for, from its own list."""
+        number, row, _chosen = entry = self._entries[position]
+        model, combo = self.item_model, self.sources[number][0]
+        index, data = model.index(position, 0), combo.itemData(row)
+        model.setData(index, combo.itemText(row), QtCore.Qt.ItemDataRole.DisplayRole)
+        model.setData(index, combo.itemData(row, LOCAL_ROLE), LOCAL_ROLE)
+        icon = combo.itemIcon(row)
+        if not icon.isNull():
+            model.setData(index, icon, QtCore.Qt.ItemDataRole.DecorationRole)
+        model.setData(index, data if isinstance(data, str) else str(data), QtCore.Qt.ItemDataRole.UserRole)
+        model.setData(index, entry, SOURCE_ROLE)
+        model.setData(index, combo.itemData(row, RARITY_ROLE), RARITY_ROLE)
+        model.setData(index, combo.itemData(row, TRAIT_ROLE), TRAIT_ROLE)
+        model.setData(index, combo.itemData(row, TAGS_ROLE), TAGS_ROLE)
 
     def is_chosen(self, index) -> bool:
         source = index.data(SOURCE_ROLE)
@@ -586,6 +625,7 @@ class _AllTiles(_Tiles):
             return
         number, row, chosen = source
         combo, optional = self.sources[number]
+        self.last_combo = combo  # the stage title names what was picked last here
         if chosen:
             if optional and combo.count() and combo.itemData(0) is None:
                 combo.setCurrentIndex(0)  # take it off
@@ -601,9 +641,8 @@ class _AllTiles(_Tiles):
 
 class _DragScroll(QtCore.QObject):
     """
-    Scrolls a scroll area by dragging anywhere in it (tiles included), like the game's lists: a press that
-    moves more than a few pixels becomes a drag and its release is not a click; a press that stays put is
-    an ordinary click. The wheel keeps working through the scroll area itself.
+    Scrolls a scroll area by dragging anywhere in it, tiles included, like the game's lists: a press that moves more
+    than a few pixels is a drag and its release no click. The wheel keeps working through the area itself.
     """
 
     THRESHOLD = 6
@@ -666,9 +705,8 @@ class _DragScroll(QtCore.QObject):
 
 class _ScrollMarker(QtWidgets.QWidget):
     """
-    The game's list scroller: its thin gold line with the compass knob, shown while the list scrolls and faded
-    out a moment after it stops. While shown, the knob can be dragged (the list follows it up and down) and a
-    click on the line jumps there; once faded out it is hidden, so it never covers the tiles.
+    The game's list scroller: its thin gold line with the compass knob, shown while the list scrolls and a moment
+    after. The knob can be dragged, a click on the line jumps there; faded out it is hidden and never covers tiles.
     """
 
     WIDTH = 40

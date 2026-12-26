@@ -5,47 +5,51 @@ dye, outfit and accessories), preview it in 3D and export it as GLB / PMX / OBJ.
 
 from __future__ import annotations
 
+import math
 import ntpath
 import os
 import re
 import threading
 import numpy as np
+import shiboken6
 from PySide6 import QtCore, QtGui, QtWidgets
 from core import language
 from core.caches import cache_of
 from core.language import tr
 from core.logger import get_logger
-from core.npk.accessory_sockets import apply_bind_offsets, snap_brooches
 from gui.widgets.face_makeup_data import (  # noqa: F401
     KINDS,
     OWL_POSE,
     OWL_PREVIEW,
-    STANDARD_POSE,
     WARDROBE,
     _hair_data,
     _library,
     _wardrobe,
-    attachment_effects,
-    effect_models,
-    choice_key,
     dress_face_items,
     dress_hair_items,
     dress_wardrobe_items,
+    dye_outfit_items,
     hair_with_preset,
     load_face_items,
     load_wardrobe_items,
+    outfit_colormap,
+    colour_version,
+    outfit_dye_key,
     owl_clip,
-    hair_preset_colors,
-    item_shading,
     pet_clip,
     pose_items,
     prop_clip,
+    prop_key,
+    is_pose_prop,
+    saved_dyes,
+    write_props,
     write_alone_pmx_vmd,
     write_pet_pmx_vmd,
     release_caches,
 )
 from gui.widgets.cartoon_render import SETTING as SHADING_SETTING, Shading
 from gui.widgets.character_parts import CharacterParts, _choice_of, _detail_key  # noqa: F401  (also their old home)
+from gui.widgets.creator_buttons import dye_seal
 from gui.widgets.creator_effects import CreatorEffects
 from gui.widgets.creator_motion import Departure, Entrance, TabGlow
 from gui.widgets.creator_poses import LEISURE_SETTING, CreatorPoses
@@ -68,6 +72,8 @@ from gui.widgets.face_makeup_widgets import (  # noqa: F401
     SORT_UNITS,
     VIEW_BUTTONS_UP,
     VIEW_BUTTONS_X,
+    BODY_FIGURE,
+    BODY_UNITS,
     FAVOURITE_UNITS,
     ICON_ROLE,
     TAB_GAP_UNITS,
@@ -82,6 +88,7 @@ from gui.widgets.face_makeup_widgets import (  # noqa: F401
     ORDER_ROLE,
     POSE_ROLE,
     LEISURE_ROLE,
+    GHOST_ROLE,
     SORT_ROLE,
     TAGS_ROLE,
     LIST_BACK,
@@ -110,6 +117,7 @@ from gui.widgets.face_makeup_widgets import (  # noqa: F401
     _RoundButton,
     _SearchBox,
     _SlotTabs,
+    _DetailsSmoke,
     _LayerPanel,
     _HidePopup,
     _Backdrop,
@@ -117,6 +125,7 @@ from gui.widgets.face_makeup_widgets import (  # noqa: F401
     _ItemTitle,
     _EmptyNote,
     _SwatchPopup,
+    DYE_PRESETS,
     _TabSparkles,
     _Tiles,
     _sprite,
@@ -137,11 +146,12 @@ from gui.widgets.face_makeup_workers import (  # noqa: F401
     _load_item_icons,
     _load_meshes_worker,
     _load_part_worker,
-    _load_pose_worker,
     _load_ui_sprites_early,
     export_face,
 )
 
+COLOURS_OVER, COLOURS_TOP = 13, 74  # the hair colours: this far over the list's edge, this far down (units)
+ARROW_PAST = 56  # the list's arrow is this much further right beside them
 PRESET_SWATCHES = 8  # basic hairstyles have up to eight preset colours (some can also be dyed, as in the game)
 PET_SWATCHES = 6  # a pet's own colours and its dyes (the game has up to four)
 
@@ -149,6 +159,19 @@ PET_SWATCHES = 6  # a pet's own colours and its dyes (the game has up to four)
 # Pieces and pose clips kept besides the ones in use, so that going back to a recent one is quick
 RECENT_PIECES = 6
 RECENT_CLIPS = 6
+
+
+def _kept_pictures() -> dict:
+    """Button pictures kept with the app (data/creator/...), name -> QPixmap: they show at once."""
+    from core.utils import get_application_path  # pylint: disable=import-outside-toplevel
+    from gui.widgets.creator_buttons import TAILOR_BAND, TAILOR_ICON  # pylint: disable=import-outside-toplevel
+
+    kept = {}
+    for folder, name in (("body", BODY_FIGURE), ("tailor", TAILOR_ICON), ("tailor", TAILOR_BAND)):
+        picture = QtGui.QPixmap(os.path.join(get_application_path(), "data", "creator", folder, name + ".png"))
+        if not picture.isNull():
+            kept[name] = picture
+    return kept
 
 
 def _keep_recent(cache: dict, used, recent: int) -> None:
@@ -220,6 +243,10 @@ class _PageStack(QtWidgets.QStackedWidget):
         return page.minimumSizeHint() if page is not None else super().minimumSizeHint()
 
 
+def _mesh_name(path: str | None) -> str:
+    return (path or "").replace("/", "\\").rsplit("\\", 1)[-1].rsplit(".", 1)[0].lower()
+
+
 class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.QDialog):
     def __init__(self, main_window, game, folder=None):
         # No owner, like NeoXtractor's viewer windows: its own taskbar button, minimised and switched to on its own
@@ -258,10 +285,12 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
         root.setSpacing(0)
 
         self.sprites: dict[str, QtGui.QPixmap] = {}  # the game's UI sprites, filled once they load
+        self.sprites.update(_kept_pictures())
 
         self._build_bars()
         # What is on the other side: the mesh paths of earrings and brooches, the _detail_key of face details
         self.flipped: set[str] = set()
+        self.all_catalogues = False  # both sexes' lists, whichever body is worn (the switch's non-binary disc)
 
         self._build_panels(root)
 
@@ -415,6 +444,14 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
                     tr("Drag to turn the character, scroll to zoom. Close up, right-drag looks up or down.")
                 )
         self.stage_actions.triggered.connect(self._stage_picked)
+        self.own_app = QtWidgets.QApplication.instance().property("creator_app")  # creator_app.App, or None
+        if self.own_app is not None:  # NeoXtractor has the language in its settings
+            popover.addSeparator()
+            for code, name in language.LANGUAGES.items():
+                if code != language.current():
+                    popover.addAction(name).triggered.connect(
+                        lambda _checked=False, code=code: self.own_app.use_language(code)
+                    )
         options.setMenu(popover)
         bar.addWidget(options)
 
@@ -427,7 +464,7 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
         add_scene.clicked.connect(self._add_to_scene)
         save = _PlateButton(self.sprites, tr("Save texture"))
         save.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
-        save_menu = _GameMenu(self.sprites, "layers", save)
+        save_menu = _GameMenu(self.sprites, "dropdown", save)
         for label, tip, slot in (
             ("Face texture as PNG", "The face texture with the makeup baked in.", self._save_texture),
             (
@@ -451,6 +488,11 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
                 "The chosen hairstyle's texture in the chosen dye colours.",
                 self._save_hair_texture,
             ),
+            (
+                "Outfit texture as PNG",
+                "The worn outfit's texture in the chosen dye colours (mythic outfits that can be dyed).",
+                self._save_outfit_texture,
+            ),
         ):
             action = save_menu.addAction(tr(label))
             action.setToolTip(tr(tip))
@@ -459,10 +501,9 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
         save.setMenu(save_menu)
         export = _PlateButton(self.sprites, tr("Export"))
         export.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
-        export_menu = _GameMenu(self.sprites, "layers", export)
+        export_menu = _GameMenu(self.sprites, "dropdown", export)
         for label, fmt in (("PMX", "pmx"), ("FBX", "fbx"), ("OBJ", "obj")):  # GLB: through the Scene Viewer
             export_menu.addAction(tr(label)).triggered.connect(lambda _checked=False, fmt=fmt: self._export(fmt))
-        export_menu.addSeparator()
         for label, fmt, tip in (
             ("Pose as VMD", "vmd", "The chosen pose as an MMD motion for the PMX this exports."),
             ("Pose as FBX", "fbx_character", "The chosen pose on the game's default character, as FBX."),
@@ -477,8 +518,7 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
         try:  # the PMX switches only change PMX exports: in their own submenu
             from core.mesh_converter.formats.pmx import pmx_option_actions
 
-            export_menu.addSeparator()
-            pmx_menu = _GameMenu(self.sprites, "layers", export_menu, tr("PMX options"))
+            pmx_menu = _GameMenu(self.sprites, "dropdown", export_menu, tr("PMX options"))
             export_menu.addMenu(pmx_menu)
             self.pmx_actions = pmx_option_actions(pmx_menu)
             for action in self.pmx_actions:  # shown in the app's language (the switches go by setting, not text)
@@ -647,6 +687,7 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
             from gui.widgets.scene_render import SceneRenderWidget
 
             self.view3d = SceneRenderWidget()
+            self.view3d.show_grid = False
             self.view3d.show_bones = False
             self.tabs.addWidget(self.view3d)
         except Exception as exc:
@@ -850,6 +891,49 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
 
         self.sex_switch = SexSwitch(self.sprites, switch_scale, self.stage)
         self.sex_switch.picked.connect(self._sex_picked)
+        # The body sliders: a button opens them on the right, under the item's name
+        from gui.widgets.creator_body import BodyPanel
+
+        self.body_shape = {}
+        # a round button in the view row, after the eye; no ring when on
+        self.body_button = _RoundButton(tr("Body"), self.sprites, 60, sprite=BODY_FIGURE, text="")
+        self.body_button.set_units(BODY_UNITS)
+        self.body_button.backdrop = BUTTON_DISC
+        self.body_button.set_grows(self.body_button.update)
+        self.body_button.setCheckable(True)
+        self.body_panel = BodyPanel(self.sprites, self.fonts, self.stage)
+        self.body_panel.shaded = False  # the smoke behind the name and Layers is behind it too
+        self.body_panel.hide()
+        self.body_panel.changed.connect(self._body_shape_changed)
+        self.body_panel.set_measure(self._body_height)
+        self.body_panel.closed.connect(self._layout_overlays)
+        self.body_button.toggled.connect(self._body_toggled)
+        # The mythic outfit dye: a placeholder button opens the game's tailor screen (creator_tailor)
+        from gui.widgets.creator_dye import DyeBaker
+        from gui.widgets.creator_tailor import TailorScreen
+
+        self.outfit_dyes = {}  # outfit_dye_key (mesh path and colour version) -> {slot: colour}
+        self._dye_path = None
+        from gui.widgets.creator_buttons import TailorEntry
+
+        self.dye_button = TailorEntry(self.sprites, self.fonts, self.stage)  # the game's spool and the tailor's name
+        self.dye_button.hide()
+        self.dye_button.clicked.connect(self._open_tailor)
+        self.tailor = TailorScreen(getattr(self, "fonts", None), self.view3d if self.view3d is not None else self.stage)
+        self.tailor.hide()
+        self.tailor.changed.connect(self._outfit_dye_changed)
+        self.tailor.save_requested.connect(self._save_outfit_texture)
+        self.tailor.told.connect(self.show_toast)
+        self.tailor.sharing.common = lambda name: _sprite(self.sprites, name)
+        self.tailor.sharing.name_of = self._outfit_named
+        self.tailor.left.connect(self._close_tailor)
+        self.tailor.loaded.connect(self._place_tailor_camera)
+        self._tailor_hidden = None  # the widgets the tailor screen hid, while it is open
+        self._tailor_ahead = False  # its loading ahead of time was asked for
+        self._tailor_timer = QtCore.QTimer(self, singleShot=True, interval=1500)  # once the outfit itself has loaded
+        self._tailor_timer.timeout.connect(self._load_tailor_ahead)
+        self.dye_baker = DyeBaker(self)
+        self.dye_baker.done.connect(self._update_3d)
         # As in the game: its wand for a pointer, and a glow at every click
         self.tap_glows = TapGlows(self.sprites, switch_scale, self)
         self.game_pointer = GamePointer(self)
@@ -866,7 +950,7 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
         self.dye_buttons = []
         for number, tip in enumerate(("Hair colour (main)", "Second hair colour (two-tone)")):
             button = _RoundButton(tip, self.sprites, text=str(number + 1))
-            button.dye = "dye"
+            button.dye = "seal"
             button.clicked.connect(lambda _checked=False, number=number: self._pick_dye(number))
             self.dye_buttons.append(button)
         self.dye_add = _RoundButton(
@@ -879,6 +963,7 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
         self.preset_buttons = QtWidgets.QButtonGroup(self)
         for number in range(PRESET_SWATCHES):
             button = _RoundButton(tr("Preset hair colour"), self.sprites, text="")
+            button.dye, button.seal = "seal", DYE_PRESETS[number]
             button.setCheckable(True)
             button.hide()
             self.preset_buttons.addButton(button, number)
@@ -920,10 +1005,13 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
         self.skin.currentIndexChanged.connect(self._update_skin_buttons)
         self.skin_column.hide()
 
-        self.layers = _LayerPanel(self.sprites, self.stage)  # hide pieces from the view and the exports
+        self.details_smoke = _DetailsSmoke(self.sprites, self.stage)
+        self.details_smoke.hide()
+        self.layers = _LayerPanel(self.sprites, self.stage, self.fonts)  # hide pieces from the view and the exports
         self.layers.changed.connect(self._update_3d)
         self.layers.export_wanted.connect(self._export_group)
         self.layers.alone_wanted.connect(self._export_alone)
+        self.layers.props_wanted.connect(self._export_props)
         for folded in (self.layers.title.toggled, self.layers.tree.itemExpanded, self.layers.tree.itemCollapsed):
             folded.connect(lambda _what: self._layout_overlays())
         self.layers.hide()
@@ -949,6 +1037,8 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
                 button.set_grows(button.update)
             button.clicked.connect(slot)
             self.view_button_row.append(button)
+        self.body_button.setParent(self.view_controls)
+        self.view_button_row.insert(2, self.body_button)
         self._place_view_buttons()
 
     def _build_flip_buttons(self):
@@ -994,8 +1084,11 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
         self.tabs.setGeometry(rect)
         if self.view3d is not None:
             self.view3d.set_covered(menu)
+        hair = bool(getattr(self, "categories", None)) and self.pages.currentIndex() == self.category_number("hair")
+        self.side_column.layout().setSpacing(0 if hair else 6)
         self.side_column.adjustSize()
-        self.side_column.move(menu + 12, 12)
+        # the hair's colours where the game has them, close to the list
+        self.side_column.move(menu - gu(COLOURS_OVER) if hair else menu + 12, gu(COLOURS_TOP) if hair else 12)
         side_right = self.side_column.geometry().right() + 8 if self.side_column.isVisibleTo(self.stage) else menu
         if hasattr(self, "skin_column"):
             needed = self.skin_holder.sizeHint().height()
@@ -1008,6 +1101,8 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
         texture = self.tabs.currentIndex() == 1  # the texture's own button there, the 3D view's in 3D
         for button, for_texture in zip(self.export_buttons, (False, True, False)):
             button.setHidden(for_texture != texture)
+        if self.own_app is not None:
+            self.export_buttons[0].hide()  # the Scene Viewer is NeoXtractor's
         self.action_bar.layout().activate()
         self.action_bar.adjustSize()
         self.action_bar.move(rect.width() - self.action_bar.width(), 0)
@@ -1022,6 +1117,9 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
             if column is not None and column.isVisibleTo(self.stage) and column.geometry().bottom() > switch_top:
                 switch_left = max(switch_left, column.geometry().right() + 10)
         self.sex_switch.move(switch_left - self.sex_switch.edge(), switch_top)
+        right = self.sex_switch.mapTo(self.stage, self.sex_switch.disc_right())
+        self.dye_button.rescale()
+        self.dye_button.move(right.x() + gu(14), right.y() - self.dye_button.height() // 2)
         self.flip_controls.adjustSize()
         self.flip_controls.move(
             actions.left() - self.flip_controls.width() - 12,
@@ -1046,20 +1144,36 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
         title_width = max(240, min(340, rect.width() - side_right - 40))
         title_width = self.item_title.used_width(title_width)  # as wide as its widest line: flush with the corner
         self.item_title.resize(title_width, self.item_title.fit(title_width))
-        self.item_title.move(rect.width() - self.item_title.width() - 16, 16)
+        # the name and Layers start on one line, where the game's details column does (a wider name: further left)
+        details = min(rect.width() - gu(358), rect.width() - self.item_title.width() - 16)
+        self.item_title.move(details, 16)
         self.item_title.setVisible(self.tabs.currentIndex() == 0 and bool(self.item_title.text()))
         # the body size switch: left of the name, on the Clothes list only (as in the game)
         key = self.categories[max(0, self.pages.currentIndex())]["key"] if getattr(self, "categories", None) else ""
         self.size_button.setVisible(self.item_title.isVisible() and key == "clothes" and not self._panels_hidden)
         self.size_button.move(self.item_title.x() - self.size_button.width() - 6, self.item_title.y() + 14)  # by line 1
+        # Layers, or the body sliders in its place while they are open: close under the tags
+        top = self.item_title.geometry().bottom() - tuned(2) if self.item_title.isVisible() else 16
+        self.body_panel.set_heading(tr("Body Adjustments"))
+        body_left = details - self.body_panel.words_left()  # its words in line with the name; its shade to the edge
+        self.body_panel.resize(rect.width() - body_left, self.body_panel.sizeHint().height())
+        self.body_panel.move(body_left, top)
         if hasattr(self, "layers"):
-            top = self.item_title.geometry().bottom() + 12 if self.item_title.isVisible() else 16
             room = max(60, actions.top() - 12 - top)
             height = min(self.layers.sizeHint().height(), room)
             self.layers.setFixedHeight(height)
-            self.layers.move(actions.right() + 1 - self.layers.width(), actions.top() - 12 - height)
-            self.layers.setVisible(self.tabs.currentIndex() == 0 and bool(self.layers._groups))
+            self.layers.move(details, top)
+            shown = self.tabs.currentIndex() == 0 and bool(self.layers._groups)
+            sliders = self.body_panel.isVisible()  # they take its place while open
+            self.layers.setVisible(shown and not sliders)
+            # the smoke is as large when Layers is folded as when it is open
+            words = self.body_panel.height() if sliders else min(self.layers.full_height(), room)
+            self.details_smoke.cover(details, top + words)
+            self.details_smoke.setVisible(shown or sliders)
+            self.details_smoke.raise_()
             self.layers.raise_()
+        if self.body_panel.isVisible():
+            self.body_panel.raise_()
         left = self.view_controls.geometry().right() + 12
         self.notes.setFixedWidth(max(200, min(520, rect.width() - left - self.action_bar.width() - 36)))
         self.notes.adjustSize()
@@ -1072,10 +1186,13 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
                 self.collapse_button.update()
         if hasattr(self, "expand_arrow"):
             self.expand_arrow.setVisible(not self.panel.isHidden())
-            self.expand_arrow.move(menu, max(0, (rect.height() - self.expand_arrow.height()) // 2))
+            past = gu(ARROW_PAST) if hair and self.side_column.isVisibleTo(self.stage) else 0  # right of the colours
+            self.expand_arrow.move(menu + past, max(0, (rect.height() - self.expand_arrow.height()) // 2))
         for widget in (
             self.side_column,
             self.sex_switch,
+            self.body_panel,
+            self.dye_button,
             self.item_title,
             self.size_button,
             self.view_controls,
@@ -1087,6 +1204,8 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
             widget.raise_()
         if hasattr(self, "expand_arrow"):
             self.expand_arrow.raise_()
+        if getattr(self, "_tailor_hidden", None) is not None:
+            self._keep_tailor_clear()
 
     def _set_notes(self, text):
         """The creator's status messages (loading, missing pieces, errors) go to the log, not onto the 3D view."""
@@ -1129,6 +1248,12 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
         self.side_column.setVisible(not self._panels_hidden and key in ("hair", "pet"))  # hair dye, pet colours
         self.skin_column.setVisible(not self._panels_hidden and key == "face")
         self.sex_switch.setVisible(not self._panels_hidden)
+        self.body_button.setVisible(not self._panels_hidden)
+        if self._panels_hidden:
+            self.body_panel.hide()
+        elif self.body_button.isChecked():
+            self.body_panel.show()  # (closing is the panel's own fade, from _body_toggled)
+        self._refresh_dye()
         self._update_dye_buttons()
         self._update_title()
         self._layout_overlays()
@@ -1162,7 +1287,8 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
 
     def _queued_empty_note(self):
         self._empty_note_queued = False
-        self._update_empty_note()
+        if shiboken6.isValid(self):
+            self._update_empty_note()
 
     def _update_empty_note(self):
         """The crest over the list while its search or Filter leaves no item to show."""
@@ -1352,6 +1478,8 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
         if not getattr(self, "categories", None):
             return None
         category = self.categories[max(0, self.pages.currentIndex())]
+        if category["key"] == "all":  # every list at once: the stage title names the last item picked there
+            return getattr(getattr(self, "all_tiles", None), "last_combo", None)
         if category["title_combo"] is not None:
             return category["title_combo"]
         boxes = category["boxes"]
@@ -1365,6 +1493,8 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
         text = item_text(combo, combo.currentIndex()) if combo is not None and combo.currentIndex() >= 0 else ""
         name = text.partition("  ·  ")[0]
         category = self.categories[max(0, self.pages.currentIndex())]
+        if category["key"] == "all":
+            category = next((c for c in self.categories if combo in c["boxes"]), category)
         if combo is not None and combo.currentData() is None and combo is not self.face:
             self.item_title.set_item("", ())
         else:
@@ -1393,6 +1523,9 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
             self.side_column.hide()
             self.skin_column.hide()
             self.sex_switch.hide()
+            self.body_button.hide()
+            self.body_panel.hide()
+            self.dye_button.hide()
         self._layout_overlays()
 
     def _toggle_expanded(self):
@@ -1438,6 +1571,7 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
         for button, combo in zip(self.dye_buttons, (self.hair_color1, self.hair_color2)):
             rgb = combo.currentData()
             button.color = hex_color(rgb) if rgb is not None else None
+            button.seal = self._dye_seal(rgb) if rgb is not None else None
             button.setAccessibleName(language.shown(combo.currentText()) or tr("Hair colour"))
             button.update()
         self.dye_original.setCheckable(True)
@@ -1456,12 +1590,10 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
         self.dye_add.setAccessibleName(
             tr("Hair colour") if not dyed else tr("Add a second colour (two-tone hair)")
         )
-        presets = hair.get("presets") if isinstance(hair, dict) and not dyeable else None
-        colors = self._preset_colors(hair) if presets and on_hair else []
+        presets = len(hair.get("presets") or ()) if isinstance(hair, dict) and not dyeable and on_hair else 0
         for number, button in enumerate(self.preset_buttons.buttons()):
-            button.setVisible(number < len(colors))
-            if number < len(colors):
-                button.color = colors[number]
+            button.setVisible(number < presets)
+            if number < presets:
                 button.setChecked(number == hair.get("preset", 0))
                 button.update()
         on_pet = self.categories[max(0, self.pages.currentIndex())]["key"] == "pet"
@@ -1489,12 +1621,12 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
         self._update_dye_buttons()
         self._schedule()  # the pet reloads in its new colours
 
-    def _preset_colors(self, hair) -> list[str]:
-        """A basic hairstyle's swatch colours, worked out once per hairstyle."""
-        cache = cache_of(self, "_preset_color_cache")
-        if hair["folder"] not in cache:
-            cache[hair["folder"]] = hair_preset_colors(self.library, hair)
-        return cache[hair["folder"]]
+    def _dye_seal(self, rgb):
+        cache = cache_of(self, "_dye_seals")
+        rgb = tuple(rgb)
+        if cache.get(rgb) is None:
+            cache[rgb] = dye_seal(self.sprites, rgb)
+        return cache[rgb]
 
     def _pick_hair_preset(self, number):
         """Wear a basic hairstyle using one of its preset colours."""
@@ -1550,7 +1682,8 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
         if combo.count() <= 1:
             return
         popup = _SwatchPopup(
-            self, combo, self.sprites, "Original colour" if number == 0 else "Same as colour 1 (one colour)"
+            self, combo, self.sprites, "Original colour" if number == 0 else "Same as colour 1 (one colour)",
+            self._dye_seal,
         )
         anchor = self.dye_buttons[number] if self.dye_buttons[number].isVisible() else self.dye_add
         popup.adjustSize()
@@ -1612,6 +1745,293 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
             settings.set(BODY_SIZE_SETTING, "adult" if number == 1 else "original", True)
         self._update_size_button()
         self._update_3d()
+        self.body_panel.refresh_height()
+
+    def _body_toggled(self, on: bool):
+        if on and not self._panels_hidden:
+            self.body_panel.show()
+            self.body_panel.refresh_height()
+        else:
+            self.body_panel.close_animated()
+        self._layout_overlays()
+
+    def _tailor_covers(self) -> list:
+        """What the tailor screen hides: the window's menus and the stage's overlays (not the 3D view)."""
+        found = []
+        for parent, keep in ((self, (self.stage, getattr(self, "favourites_book", None))), (self.stage, (self.tabs,))):
+            for widget in parent.findChildren(QtWidgets.QWidget, options=QtCore.Qt.FindChildOption.FindDirectChildrenOnly):
+                if widget not in keep and not isinstance(widget, QtWidgets.QMenu) and not widget.isWindow():
+                    found.append(widget)
+        return found
+
+    def _load_tailor_ahead(self):
+        """The tailor screen's pictures, read while the player looks at the outfit, so it opens at once."""
+        if getattr(self, "library", None) is not None:
+            self.tailor.load(self.library.index, ahead=True)
+
+    def _open_tailor(self):
+        colormap = self._worn_colormap()
+        if colormap is None or self._tailor_hidden is not None:
+            return
+        self._tailor_hidden = [w for w in self._tailor_covers() if w.isVisible()]
+        for widget in self._tailor_hidden:
+            widget.hide()
+        self._show_in_tailor(colormap)
+        self.tailor.load(self.library.index)
+        if self.view3d is not None:
+            self.view3d.set_covered(0)
+            self.view3d.set_stage(None, self.objects3d)
+            self.tailor.backdrop.connect(self.view3d.set_backdrop)
+        self.tailor.setGeometry(self.tailor.parentWidget().rect())
+        self.tailor.show()
+        self.tailor.raise_()
+        self.tailor._send_backdrop()  # pylint: disable=protected-access
+        if self.view3d is not None:
+            camera = self.view3d.camera
+            self._camera_before_tailor = (camera.yaw, camera.pitch, camera.roll, camera.pos(), camera.dist, camera.fov_y,
+                                          camera.perspective)
+            self._grid_before_tailor = self.view3d.show_grid
+            self.view3d.show_grid = False  # the game's room, not the editor's floor grid
+            self.view3d.spin_only = True  # as in the game: the character turns round, the camera stays
+        self._tailor_camera_size = None
+        self._place_tailor_camera()
+
+    def _show_in_tailor(self, colormap):
+        self.tailor.set_outfit(colormap, self.outfit_dyes.get(self._worn_dye_key()), self._outfit_title())
+        self.tailor.sharing.outfit = (_mesh_name(self._worn_outfit()), colormap.version)
+
+    def _outfit_named(self, outfit: str, version: str) -> str:
+        """The name of the outfit a dye code is for (its mesh's name and colour version), "" when it isn't listed."""
+        clothes = self.wardrobe.get("clothes")
+        for row in range(clothes.count() if clothes is not None else 0):
+            path = clothes.itemData(row)
+            if (isinstance(path, str) and _mesh_name(path) == outfit.lower()
+                    and colour_version(self.library, path, clothes.itemData(row, TEXTURE_ROLE)) == version):
+                return self._outfit_title(row)
+        return ""
+
+    def _outfit_title(self, row: int | None = None) -> str:
+        """An outfit's name (the worn one's), in the app's language, without the file name after it."""
+        clothes = self.wardrobe.get("clothes")
+        row = clothes.currentIndex() if row is None and clothes is not None else row
+        text = item_text(clothes, row) if clothes is not None and clothes.count() else ""
+        return re.split(r"\s+[\u00b7|]\s+", text)[0].strip()
+
+    def _place_tailor_camera(self):
+        """
+        The 3D view's camera where the game's tailor screen has its own (tailor_room's camera_27). Again only when the
+        screen's size changes, so turning the character stays.
+        """
+        if self.view3d is None or self._tailor_hidden is None or not self.objects3d:
+            return
+        size = (self.tailor.width(), self.tailor.height())
+        seen = self.tailor.camera
+        if seen is None or size == self._tailor_camera_size:
+            return
+        self._tailor_camera_size = size
+        eye, ahead = seen["eye"], seen["forward"]
+        flat = math.hypot(ahead[0], ahead[2])
+        # it turns round the character's upright axis: look at the point of the view's middle nearest to that
+        distance = -(eye[0] * ahead[0] + eye[2] * ahead[2]) / (flat * flat)
+        camera = self.view3d.camera
+        camera.perspective, camera.fov_y = True, seen["fov"]
+        camera.yaw = math.degrees(math.atan2(ahead[0], -ahead[2]))
+        camera.pitch = math.degrees(math.asin(-ahead[1]))
+        camera.roll = 0.0
+        camera.focus([0.0, float(eye[1] + ahead[1] * distance), 0.0])  # (focus sets the distance to its least)
+        camera.dist = float(distance)
+        self.view3d.update()
+
+    def _close_tailor(self):
+        if self._tailor_hidden is None:
+            return
+        self.tailor.hide()
+        hidden, self._tailor_hidden = self._tailor_hidden, None
+        for widget in hidden:
+            widget.show()
+        if self.view3d is not None:
+            try:
+                self.tailor.backdrop.disconnect(self.view3d.set_backdrop)
+            except (RuntimeError, TypeError):
+                pass
+            self.view3d.set_backdrop(None)
+            self.view3d.spin_only = False
+            self.view3d.show_grid = getattr(self, "_grid_before_tailor", True)
+            before = getattr(self, "_camera_before_tailor", None)
+            if before is not None:  # the camera as it was before the tailor
+                camera = self.view3d.camera
+                camera.yaw, camera.pitch, camera.roll = before[:3]
+                camera.focus([before[3].x(), before[3].y(), before[3].z()])
+                camera.dist = before[4]
+                camera.fov_y, camera.perspective = before[5:]
+            self._update_stage()
+        self._show_category(self.pages.currentIndex())
+        self._layout_overlays()
+
+    def _keep_tailor_clear(self):
+        """While the tailor screen is open, menus that other code shows again stay hidden."""
+        if self._tailor_hidden is None:
+            return
+        for widget in self._tailor_covers():
+            if widget.isVisible():
+                widget.hide()
+                if widget not in self._tailor_hidden:
+                    self._tailor_hidden.append(widget)
+        if self.view3d is not None:
+            self.view3d.set_covered(0)
+        self.tailor.setGeometry(self.tailor.parentWidget().rect())
+        self.tailor.raise_()
+        self._place_tailor_camera()
+
+    def _worn_outfit(self) -> str | None:
+        """The worn outfit's mesh path (shown, not hidden), or None."""
+        clothes = getattr(self, "wardrobe", {}).get("clothes")
+        if clothes is None or "clothes" in getattr(self, "hidden_slots", ()):
+            return None
+        return clothes.currentData() or None
+
+    def _worn_colour(self) -> str | None:
+        """The worn outfit's recolour texture (None: its first colours)."""
+        return self.wardrobe["clothes"].currentData(TEXTURE_ROLE)
+
+    def _worn_dye_key(self) -> str:
+        """What the worn outfit's dye is kept under in outfit_dyes ("": none worn)."""
+        path = self._worn_outfit()
+        if not path or getattr(self, "library", None) is None:
+            return ""
+        return outfit_dye_key(self.library, path, self._worn_colour())
+
+    def _worn_colormap(self):
+        """The worn outfit's dye in its colour version, or None when it can't be dyed."""
+        path = self._worn_outfit()
+        if not path or getattr(self, "library", None) is None:
+            return None
+        return outfit_colormap(self.library, path, self._worn_colour())
+
+    def _refresh_dye(self):
+        if getattr(self, "dye_button", None) is None:
+            return
+        path = self._worn_outfit()
+        colormap = self._worn_colormap()
+        shown = colormap is not None and not self._panels_hidden
+        self.dye_button.setVisible(shown and self._tailor_hidden is None)
+        if colormap is not None and not self._tailor_ahead:  # an outfit that can be dyed: the screen is made ready
+            self._tailor_ahead = True
+            self._tailor_timer.start()
+        if self._tailor_hidden is not None:
+            if colormap is None:
+                self._close_tailor()
+            elif colormap is not self.tailor.colormap:
+                self._show_in_tailor(colormap)
+        if path != self._dye_path:
+            self._dye_path = path
+            self._layout_overlays()
+
+    def set_outfit_dyes(self, dyes: dict):
+        """The outfit dyes as a saved look has them ({outfit_dye_key: {slot: colour}}), once it is worn."""
+        picked = [_choice_of(combo, self.flipped) for combo in self.wardrobe.values() if combo.currentData()]
+        self.outfit_dyes = saved_dyes(self.library, dyes, picked)
+        self._dye_path = None
+        if self._tailor_hidden is not None:
+            self.tailor.colormap = None  # shown again with the look's colours
+        self._refresh_dye()
+        self._bake_dyes()
+
+    def _outfit_dye_changed(self, colours: dict):
+        key = self._worn_dye_key()
+        if not key:
+            return
+        if colours:
+            self.outfit_dyes[key] = dict(colours)
+        else:
+            self.outfit_dyes.pop(key, None)
+        self._bake_dyes()
+
+    def _dye_unbaked(self):
+        self._bake_dyes()
+
+    def _bake_dyes(self):
+        """Bake the worn outfit's dye away from the window; the 3D view updates when it is ready."""
+        library, path, texture, colours, items = self._worn_dye()
+        if not colours or items is None:
+            self._update_3d()
+            return
+        self.dye_baker.start(lambda: dye_outfit_items(library, items, path, colours, texture=texture))
+
+    def _worn_dye(self) -> tuple:
+        """The worn outfit for dye_outfit_items: (library, mesh path, recolour texture, dye, loaded items or None)."""
+        path = self._worn_outfit()
+        cache = getattr(self, "part_items", {})
+        loaded = [cache[self._part_key(p, t, s)] for p, t, s in self.wardrobe_choices()
+                  if p == path and self._part_key(p, t, s) in cache]
+        colours = self.outfit_dyes.get(self._worn_dye_key())
+        texture = self._worn_colour() if path else None
+        return getattr(self, "library", None), path, texture, colours, loaded[0] if loaded else None
+
+    def _save_outfit_texture(self):
+        """The worn outfit's dyed textures as PNG (one per texture the dye changes)."""
+        title = tr("Save outfit texture")
+        library, path, texture, colours, items = self._worn_dye()
+        if not colours or items is None:
+            QtWidgets.QMessageBox.information(self, title, tr("Pick a dye colour for the outfit first."))
+            return
+        images = {}
+        for item in dye_outfit_items(library, items, path, colours, texture=texture):
+            for part in item["parts"]:
+                name = str(part.get("texture") or "")
+                if name.endswith("_dyed.png") and part.get("image") is not None:
+                    images.setdefault(name, part["image"])
+        if not images:
+            QtWidgets.QMessageBox.information(self, title, tr("Pick a dye colour for the outfit first."))
+            return
+        if len(images) == 1:
+            name, image = next(iter(images.items()))
+            target, _ = QtWidgets.QFileDialog.getSaveFileName(self, title, name, tr("PNG image (*.png)"))
+            self._save_image(image, target, title)
+            return
+        folder = QtWidgets.QFileDialog.getExistingDirectory(self, title)
+        if not folder:
+            return
+        try:
+            for name, image in images.items():
+                image.save(os.path.join(folder, name))
+        except (OSError, ValueError) as exc:
+            QtWidgets.QMessageBox.warning(self, title, str(exc))
+            return
+        self.show_toast(tr("Saved the texture successfully at") + "\n" + folder)
+
+    def set_body_shape(self, shape: dict):
+        """The body sliders as a saved look has them (an empty dict: as modelled)."""
+        self.body_panel.set_shape(shape)
+        self._body_shape_changed(self.body_panel.shape)
+
+    def _body_shape_changed(self, shape: dict):
+        from core.mesh_converter import body_size
+
+        shape = body_size.clean_shape(shape)
+        if shape == self._body_shape():
+            return
+        self.body_shape = shape
+        self._update_3d()
+
+    def _body_height(self):
+        """The body's height in model units as shown (rest pose, with body size II and the sliders), or None."""
+        if getattr(self, "face_items", None) is None or getattr(self, "library", None) is None:
+            return None
+        deformer = self._size_deformer()
+        key = (id(self.face_items[1]), self._size_two(), tuple(sorted(self._body_shape().items())),
+               tuple(self.wardrobe_paths()))
+        cached = getattr(self, "_height_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        tops = []
+        for item in self.face_items[1]:
+            mesh = deformer.apply(item["mesh"]) if deformer is not None else item["mesh"]
+            if mesh.position:
+                tops.append(float(np.asarray(mesh.position, float)[:, 1].max()))
+        height = max(tops) if tops else None
+        self._height_cache = (key, height)
+        return height
 
     def _size_two(self) -> bool:
         from gui.widgets.character_exports import body_size_adult
@@ -1643,6 +2063,8 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
 
         for name, image in sprites.items():
             self.sprites[name] = QtGui.QPixmap.fromImage(pil_to_qimage(image))
+        if self.library is not None:
+            self._update_dye_buttons()  # the dyes' seals are drawn from these
         QtCore.QTimer.singleShot(0, self._place_rail_glow)
         QtCore.QTimer.singleShot(0, self.entrance.play)  # only the first time
         self._draw_favourite()
@@ -1663,6 +2085,9 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
                     tag.update()
             elif isinstance(widget, _LayerPanel):
                 widget.refresh()
+                widget.title.update()
+                widget.arrow.update()
+            elif isinstance(widget, _DetailsSmoke):
                 widget.update()
             elif isinstance(
                 widget,
@@ -1684,8 +2109,11 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
 
     def _loaded(self, payload, error):
         if error:
-            self._set_notes(tr("Could not read the makeup data: {}").format(error))
+            self.empty_note.text = tr("Could not read the makeup data: {}").format(error)
+            self.empty_note.update()
+            self._set_notes(self.empty_note.text)
             return
+        self.empty_note.text = tr("Nothing here matches the search or the Filter.")
         self.library, self.faces, self.files, self.options = payload
         for folder in self.faces:
             self.face.addItem(folder.rsplit("\\", 1)[-1], folder)
@@ -1805,12 +2233,29 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
                     combo.setItemIcon(row, QtGui.QIcon(QtGui.QPixmap.fromImage(image)))
         self._update_title()
         if getattr(self, "all_tiles", None) is not None:
-            self.all_tiles.schedule()
+            self.all_tiles.tiles_changed()
 
-    def _sex_picked(self, sex):
-        """The switch has played: load the new character. Without one (nothing is loaded yet), it goes back."""
-        self._switch_sex(sex)
-        self.sex_switch.show_sex(self._sex() if self.face.currentData() else "female")
+    def _switch_state(self) -> str:
+        """What the switch shows: "all" (non-binary: both catalogues), else the body's sex."""
+        return "all" if self.all_catalogues else (self._sex() if self.face.currentData() else "female")
+
+    def _sex_picked(self, state):
+        """
+        The switch has played: the boy, the girl (this body's lists only; another body is a random new look) or
+        non-binary (both catalogues and both sexes' faces; the face picks the body). Nothing loaded yet: it goes back.
+        """
+        if not self.face.currentData():
+            self.sex_switch.show_sex(self._switch_state())
+            return
+        if state == "all":
+            self._all_toggled(True)
+        else:
+            if self.all_catalogues and state == self._sex():
+                self._all_toggled(False)  # the same body, its own lists again
+            else:
+                self.all_catalogues = False
+                self._switch_sex(state)
+        self.sex_switch.show_sex(self._switch_state())
 
     def _switch_sex(self, sex):
         if sex != self._sex():
@@ -1848,12 +2293,16 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
         return all(path and self.library.index.locate(path) is not None for path in textures)
 
     def _fill_presets(self, sex):
+        """The face presets of this body's sex, or both sexes' (non-binary: the face picks the body)."""
         from core.npk.face_makeup import face_sex
 
         blocker = QtCore.QSignalBlocker(self.preset)
+        picked = self.preset.currentData()
         self.preset.clear()
-        for preset in getattr(self, "_all_presets", []):
-            if face_sex(preset["key"].split("|", 1)[0]) != sex:
+        presets = getattr(self, "_all_presets", [])
+        of_sex = [face_sex(preset["key"].split("|", 1)[0]) == sex for preset in presets]
+        for preset, own in sorted(zip(presets, of_sex), key=lambda pair: not pair[1]):  # this body's first
+            if not own and not self.all_catalogues:
                 continue
             self.preset.addItem(preset["name"], preset["key"])
             self.preset.setItemData(self.preset.count() - 1, preset.get("local"), LOCAL_ROLE)
@@ -1861,16 +2310,19 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
             self.preset.setItemData(self.preset.count() - 1, preset.get("rarity"), RARITY_ROLE)
             self.preset.setItemData(self.preset.count() - 1, tuple(preset.get("traits") or ()), TRAIT_ROLE)
             self.preset.setItemData(self.preset.count() - 1, tuple(preset.get("tags") or ()), TAGS_ROLE)
+        row = self.preset.findData(picked) if picked is not None else -1
+        if row >= 0:
+            self.preset.setCurrentIndex(row)
         del blocker
-        self._preset_sex = sex
+        self._preset_sex = (sex, self.all_catalogues)
 
     def _face_changed(self):
         folder = self.face.currentData()
         if not folder:
             return
         sex = self._sex()
-        self.sex_switch.show_sex(sex)
-        if getattr(self, "_preset_sex", None) != sex:
+        self.sex_switch.show_sex(self._switch_state())
+        if getattr(self, "_preset_sex", None) != (sex, self.all_catalogues):
             self._fill_presets(sex)
         blockers = [QtCore.QSignalBlocker(w) for w in [self.shape, self.skin] + list(self.choices.values())]
         previous = {
@@ -1901,10 +2353,13 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
             self.skin.setCurrentIndex(numbers.index(previous_skin))
         elif offered and numbers:  # else the first tone in the game's order
             self.skin.setCurrentIndex(min(range(len(numbers)), key=lambda r: offered.get(numbers[r], (9999,))[0]))
+        other = "male" if sex == "female" else "female"
         for kind, combo in self.choices.items():
             combo.clear()
             combo.addItem("None", None)
-            for option in self.options[sex][kind]:
+            # non-binary: the other sex's makeup too, after this body's (it bakes onto this face: the face places it)
+            others = list(self.options.get(other, {}).get(kind, ())) if self.all_catalogues else []
+            for option in list(self.options[sex][kind]) + others:
                 combo.addItem(option.name, option)
                 combo.setItemData(combo.count() - 1, getattr(option, "local", None), LOCAL_ROLE)
                 combo.setItemData(combo.count() - 1, getattr(option, "rarity", None), RARITY_ROLE)
@@ -1915,12 +2370,14 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
                 for row in range(1, combo.count()):
                     if combo.itemData(row).row.get("id") == previous[kind]:
                         combo.setCurrentIndex(row)
-        if getattr(self, "_wardrobe_sex", None) != sex:
+        catalogue = (sex, self.all_catalogues)
+        if getattr(self, "_wardrobe_sex", None) != catalogue:
             for kind, combo in self.wardrobe.items():
                 ward_blocker = QtCore.QSignalBlocker(combo)
+                worn = (combo.currentData(), combo.currentData(TEXTURE_ROLE)) if combo.currentData() else None
                 combo.clear()
                 combo.addItem("None", None)
-                for entry in self.options["wardrobe"]["items"][sex][kind]:
+                for entry in self._catalogue(sex, kind):
                     combo.addItem(entry["name"], entry["path"])
                     combo.setItemData(combo.count() - 1, entry.get("local"), LOCAL_ROLE)
                     combo.setItemData(combo.count() - 1, entry.get("icon"), ICON_ROLE)
@@ -1932,21 +2389,33 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
                     combo.setItemData(combo.count() - 1, tuple(entry.get("tags") or ()), TAGS_ROLE)
                     combo.setItemData(combo.count() - 1, entry.get("idle"), POSE_ROLE)
                     combo.setItemData(combo.count() - 1, entry.get("leisure"), LEISURE_ROLE)
+                    combo.setItemData(combo.count() - 1, entry.get("ghost"), GHOST_ROLE)
+                before = getattr(self, "_wardrobe_sex", (None, False))
+                if worn is not None and (catalogue[0] == before[0] or (catalogue[1] and before[1])):
+                    # the same body with more or fewer lists, or non-binary on another body: what is on stays
+                    self._keep_worn(combo, kind, *worn)
                 del ward_blocker
-            self._wardrobe_sex = sex
-        if getattr(self, "_hair_sex", None) != sex:
+            self._wardrobe_sex = catalogue
+        if getattr(self, "_hair_sex", None) != catalogue:
             hair_blocker = QtCore.QSignalBlocker(self.hair)
+            before = getattr(self, "_hair_sex", (None, False))
+            worn = self.hair.currentData() if catalogue[0] == before[0] or (catalogue[1] and before[1]) else None
             self.hair.clear()
             self.hair.addItem("None", None)
-            for hair in self.options["hair"]["hairs"]:
-                if hair["sex"] == sex:
-                    self.hair.addItem(hair["name"], hair)
-                    self.hair.setItemData(self.hair.count() - 1, hair.get("local"), LOCAL_ROLE)
-                    self.hair.setItemData(self.hair.count() - 1, hair.get("icon"), ICON_ROLE)
-                    self.hair.setItemData(self.hair.count() - 1, hair.get("rarity"), RARITY_ROLE)
-                    self.hair.setItemData(self.hair.count() - 1, tuple(hair.get("traits") or ()), TRAIT_ROLE)
-                    self.hair.setItemData(self.hair.count() - 1, tuple(hair.get("tags") or ()), TAGS_ROLE)
-            self._hair_sex = sex
+            for hair in self._hairs(sex):
+                self.hair.addItem(hair["name"], hair)
+                self.hair.setItemData(self.hair.count() - 1, hair.get("local"), LOCAL_ROLE)
+                self.hair.setItemData(self.hair.count() - 1, hair.get("icon"), ICON_ROLE)
+                self.hair.setItemData(self.hair.count() - 1, hair.get("rarity"), RARITY_ROLE)
+                self.hair.setItemData(self.hair.count() - 1, tuple(hair.get("traits") or ()), TRAIT_ROLE)
+                self.hair.setItemData(self.hair.count() - 1, tuple(hair.get("tags") or ()), TAGS_ROLE)
+            if worn is not None:
+                # by what the hairstyle is, not by identity: Qt hands back a copy of the entry each time
+                same = lambda h: [h.get(k) for k in ("folder", "mesh", "dress_id")]  # noqa: E731
+                rows = [row for row in range(1, self.hair.count()) if same(self.hair.itemData(row)) == same(worn)]
+                rows = rows or [row for row in range(1, self.hair.count()) if self.hair.itemData(row).get("sex") == sex]
+                self.hair.setCurrentIndex(rows[0] if rows else 0)
+            self._hair_sex = catalogue
             del hair_blocker
         if getattr(self, "_pose_sex", None) != sex:
             self._fill_poses(sex)
@@ -1957,6 +2426,44 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
         self._apply_item_icons()
         self._request_item_icons()
         self._update_flip()
+        self._schedule()
+
+    def _catalogue(self, sex, kind) -> list[dict]:
+        """A wardrobe list's entries: this sex's, then in both-catalogues mode the other's (each piece once)."""
+        items = self.options["wardrobe"]["items"]
+        own = list(items[sex][kind])
+        if not self.all_catalogues:
+            return own
+        seen = {(entry["path"], entry.get("texture")) for entry in own}
+        other = "male" if sex == "female" else "female"
+        return own + [entry for entry in items.get(other, {}).get(kind, ()) if (entry["path"], entry.get("texture")) not in seen]
+
+    def _hairs(self, sex) -> list[dict]:
+        hairs = self.options["hair"]["hairs"]
+        own = [hair for hair in hairs if hair["sex"] == sex]
+        return own + [hair for hair in hairs if hair["sex"] != sex] if self.all_catalogues else own
+
+    def _keep_worn(self, combo, kind, path, texture):
+        """After a list is filled again: the piece that was on, else (an outfit of the other list) one of this body's."""
+        import random
+
+        rows = [row for row in range(1, combo.count()) if combo.itemData(row) == path]
+        row = next((r for r in rows if combo.itemData(r, TEXTURE_ROLE) == texture), rows[0] if rows else None)
+        if row is None and kind == "clothes" and combo.count() > 1:
+            named = [r for r in range(1, combo.count()) if combo.itemData(r, ICON_ROLE)]
+            row = random.choice(named or list(range(1, combo.count())))
+        combo.setCurrentIndex(row or 0)
+
+    def _all_toggled(self, on):
+        """Non-binary (the switch's third disc, a saved look): both catalogues in the lists, or this body's only."""
+        if on == self.all_catalogues:
+            return
+        self.all_catalogues = on
+        self.sex_switch.show_sex(self._switch_state())
+        if not self.face.currentData():
+            return
+        self._face_changed()
+        self._wardrobe_changed()
         self._schedule()
 
     def _randomize(self):
@@ -1971,6 +2478,7 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
             combo.setCurrentIndex(0)
 
     def _wardrobe_changed(self, _index=None):
+        self._refresh_dye()
         for key in self.__dict__.pop("_failed_parts", set()):  # a piece that failed to load gets another try
             getattr(self, "part_items", {}).pop(key, None)
         self._update_flip()
@@ -1983,14 +2491,19 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
         if not self.pose.currentData():  # the outfit's own idle may have changed
             self._pose_changed()
         elif self._clip_files(self.pose.currentData()):  # a clip may bring the worn outfit's own models
-            key = (self._sex(), self.pose.currentData())
+            key = self._pose_key(self.pose.currentData())
             if key not in getattr(self, "_loading_poses", set()):
                 getattr(self, "pose_clips", {}).pop(key, None)
                 getattr(self, "pose_props", {}).pop(key, None)
             self._pose_changed()
+        elif self._shown_pose() is None:  # an outfit of the other sex plays its own version of the pose
+            self._pose_changed()
         if self.dressed is None or self._transformed() is not None:
             self._schedule()  # an outfit's other look may change the hairstyle: the dye is baked again
             return
+        if not self._bake_is_current():
+            # the worn outfit changed the skin (a ghost's) or took its own hairstyle with it
+            self._schedule()
         self._ensure_meshes()
         self._update_3d()
 
@@ -2112,6 +2625,8 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
             return
         self.preview_image = image
         self.dressed = split
+        if not self._bake_is_current():
+            self._schedule()  # the hairstyle or the outfit's skin changed while this was baked
         self._ensure_meshes()
         self._update_3d()
         eye = split.get("eye")
@@ -2175,6 +2690,8 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
             self._set_notes(f"3D preview: {error}")
             return
         self.face_items = (key, items)
+        if getattr(self, "body_panel", None) is not None and self.body_panel.isVisible():
+            self.body_panel.refresh_height()
         self._update_3d()
 
     def _update_3d(self):
@@ -2188,6 +2705,8 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
         items, clip, groups = self._scene_items()
         self._set_layers(*groups)
         items = [item for item in items if item["name"] not in self.layers.hidden]
+        if not self.objects3d and not hasattr(self, "_grid_before_tailor"):
+            self.view3d.show_grid = True
         self.objects3d = self._sync_objects(self.view3d, items, clip)
         self._update_effects(clip, items)
         faces = {item["name"] for item in groups[0]}
@@ -2221,7 +2740,7 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
         used = {self._part_key(*choice) for choice in picked}
         _keep_recent(cache_of(self, "part_items"), used, RECENT_PIECES)
         clips = cache_of(self, "pose_clips")
-        playing = {(self._sex(), self.pose_clip_name())}
+        playing = {self._pose_key(self.pose_clip_name())}
         _keep_recent(clips, playing, RECENT_CLIPS)
         props = cache_of(self, "pose_props")
         for key in [key for key in props if key not in clips]:
@@ -2233,7 +2752,7 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
             del sized[key]
 
     def _set_layers(self, face_items, hair_items, wardrobe):
-        """The Layers box: the face's meshes, the hair's, then each worn piece under its slot's name."""
+        """The Layers box: the face's meshes, the hair's, each worn piece under its slot's name, the pose's props."""
         groups = [("Face", [item["name"] for item in face_items]), ("Hair", [item["name"] for item in hair_items])]
         slots = {
             self.wardrobe[kind].currentData(): label
@@ -2241,11 +2760,14 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
             if kind in self.wardrobe and self.wardrobe[kind].currentData()
         }
         by_slot: dict[str, list[str]] = {}
+        props = [item["name"] for item in wardrobe if is_pose_prop(item)]
         for item in wardrobe:
+            if is_pose_prop(item):
+                continue
             by_slot.setdefault(slots.get(item.get("path"), dict(WARDROBE).get("clothes", "Outfit")), []).append(
                 item["name"]
             )
-        groups += list(by_slot.items())
+        groups += [*by_slot.items(), (self.layers.PROPS, props)]
         self.layers.set_layers(groups)
         self._layout_overlays()
 
@@ -2253,11 +2775,10 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
         image = self.preview_image
         if image is None:
             return
-        qimage = QtGui.QImage(
-            image.tobytes("raw", "RGBA"), image.width, image.height, QtGui.QImage.Format.Format_RGBA8888
-        ).copy()
+        from gui.widgets.scene_render import pil_to_qimage
+
         self.preview.setPixmap(
-            QtGui.QPixmap.fromImage(qimage).scaled(
+            QtGui.QPixmap.fromImage(pil_to_qimage(image)).scaled(
                 self.preview.size() - QtCore.QSize(8, 8),
                 QtCore.Qt.AspectRatioMode.KeepAspectRatio,
                 QtCore.Qt.TransformationMode.SmoothTransformation,
@@ -2267,19 +2788,15 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
         brow = self.brow_image
         if brow is not None:
             brow = brow.crop((brow.width // 2, 0, brow.width, brow.height))
-        hair = (self.dressed or {}).get("hair")  # set only when a dye or preset colour changes the hair
+        hair = self._dyed_hair()  # set only when a dye or preset colour changes the hair
         slot = 0
         insets = ((self.eye_preview, self.eye_image), (self.brow_preview, brow), (self.hair_preview, hair))
         for label, inset in insets:
             if inset is None:
                 label.hide()
                 continue
-            inset = inset.convert("RGBA")
-            qinset = QtGui.QImage(
-                inset.tobytes("raw", "RGBA"), inset.width, inset.height, QtGui.QImage.Format.Format_RGBA8888
-            ).copy()
             label.setPixmap(
-                QtGui.QPixmap.fromImage(qinset).scaled(
+                QtGui.QPixmap.fromImage(pil_to_qimage(inset)).scaled(
                     148,
                     148,
                     QtCore.Qt.AspectRatioMode.KeepAspectRatio,
@@ -2517,7 +3034,7 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
             text = tr("Wait a moment for the 3D preview to finish loading, then try again.")
         elif (
             self.worn_hair() is not None and (hair_items is None or hair_items[0] != self.hair_path())
-        ) or self.wardrobe_items(self.dressed.get("sides") or {None: self.preview_image}) is None:
+        ) or self.wardrobe_items(self._sides()) is None:
             text = tr("Some pieces are still loading; try again in a moment.")
         if text:
             QtWidgets.QMessageBox.information(self, title, text)
@@ -2531,21 +3048,11 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
 
         folder = self.face.currentData()
         hair = self.worn_hair()
-        wardrobe = self.wardrobe_items(self.dressed.get("sides") or {None: self.preview_image})
+        wardrobe = self.wardrobe_items(self._sides())
         face = folder.rsplit("\\", 1)[-1]
-        sides = self.dressed.get("sides") or {None: self.preview_image}
-        items, _eyes = dress_face_items(
-            self.library,
-            self.face_items[1],
-            self._sex(),
-            face,
-            self.look(),
-            sides,
-            self.dressed.get("eye"),
-            self.dressed.get("eyebrow"),
-        )
+        items = self._dressed_face()
         if hair is not None:
-            items += dress_hair_items(self.hair_items[1], hair, self.dressed.get("hair"))
+            items += dress_hair_items(self.hair_items[1], hair, self._dyed_hair(), self.library, self._sex())
         shape = self.shape.currentText()
         outfit = (
             self.wardrobe["clothes"].currentText().split("  ·  ")[0] if self.wardrobe["clothes"].currentData() else ""
@@ -2560,10 +3067,10 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
         items += wardrobe
         items = [item for item in items if item["name"] not in self.layers.hidden]
         viewer = show_viewer(self.main_window)
-        viewer.add_baked_items(items, group)
+        viewer.add_baked_items(items, group, shape=self._body_shape())
 
     def _save_hair_texture(self):
-        dyed = (self.dressed or {}).get("hair")
+        dyed = self._dyed_hair()
         if dyed is None:
             QtWidgets.QMessageBox.information(
                 self, tr("Save hair texture"), tr("Pick a hairstyle and at least one hair colour first.")
@@ -2595,6 +3102,10 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
         folder = self.face.currentData()
         if not folder:
             return
+        played = {}  # what the props, the pet and the owl play: an FBX takes it along, a PMX has the props' as VMD
+        if fmt in ("fbx", "pmx") and self._shown_pose() is not None and self.face_items and self.dressed:
+            items, clip, _groups = self._scene_items()
+            played = {prop_key(item): self._item_clip(item, clip) for item in items if item.get("attach")}
         export_face(
             self,  # its file dialog and progress stay over the creator (on the main window they would cover it)
             self.library,
@@ -2612,6 +3123,10 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
             fmt,
             hidden=tuple(self.layers.hidden),
             pose=self._pose_settings(),
+            body_shape=self._body_shape(),
+            outfit_dyes=dict(getattr(self, "outfit_dyes", {})),
+            played=played,
+            emote=self._emote_sex(),
         )
 
     def _export_group(self, names, fmt):
@@ -2658,6 +3173,28 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
         else:
             self._export_owl(kind)
 
+    def _export_props(self, names, kind):
+        """The pose's props on their own, each as <prop>.pmx or its motion as <prop>.vmd, in the chosen folder."""
+        if self._still_loading(tr("Export as {}").format(kind.upper())):
+            return
+        items, clip, _groups = self._scene_items()
+        items = [
+            dict(item, animation=self._item_clip(item, clip))
+            for item in items
+            if item["name"] in names and item["name"] not in self.layers.hidden and is_pose_prop(item)
+        ]
+        if not items or clip is None:  # the pose has changed since
+            return
+        from gui.widgets.character_exports import start_export
+
+        library = self.library
+
+        def build(_progress, _cancelled, report, target):
+            written = write_props(library, items, target, kind, report)
+            return f"{', '.join(file.name for file in written)} in {target}"
+
+        start_export(self, f"each:{kind}", items[0]["name"], build)
+
     def _export_owl(self, kind):
         """The chosen owl as <model>.pmx, or its clip in the playing pose (else its landing) as <model>.vmd."""
         from gui.widgets.character_exports import start_export
@@ -2666,7 +3203,7 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
         path = combo.currentData() if combo is not None else None
         if not path:
             return
-        library, sex = self.library, self._sex()
+        library, sex = self.library, self._emote_sex()
         gim = path.rsplit(".", 1)[0] + ".gim"
         name = self.pose_clip_name() or ""
         clip_name = name if name and owl_clip(library, gim, name, sex) is not None else OWL_PREVIEW
@@ -2713,12 +3250,12 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
 
         # Props, the owl and the pet are exported to the VMD too, if the view shows them
         props = [(o.mesh, o.clip) for o in getattr(self, "objects3d", []) if isinstance(o.clip, AttachedClip)]
-        export_animations(self, self.game, self._sex(), names, fmt, _game_options(), props)
+        export_animations(self, self.game, self._emote_sex(), names, fmt, _game_options(), props, self._sex())
 
-def open_dialog(main_window, folder=None) -> None:
+def open_dialog(main_window, folder=None, game=None) -> None:
     from gui.widgets.character_anim_export import _game_folder
 
-    game = _game_folder()
+    game = game or _game_folder()
     if game is None:
         QtWidgets.QMessageBox.information(
             main_window,

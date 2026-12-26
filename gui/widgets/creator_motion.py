@@ -154,9 +154,8 @@ class HoverMotion(QtCore.QVariantAnimation):
 
 class _PanelMotion(QtCore.QObject):
     """
-    Slides and fades the rail, the list and the round buttons along their keyframes (rail, panel: places and alphas;
-    buttons: places, heights and alphas). The panels themselves move, so whatever happens in them meanwhile shows.
-    The pictures behind them follow them, and the 3D view shows through as they fade.
+    Slides and fades the rail, the list and the round buttons along their keyframes. The panels themselves move, so
+    whatever happens in them meanwhile shows; the pictures behind them follow.
     """
 
     def __init__(self, dialog, scale, rail, panel, buttons):
@@ -200,12 +199,11 @@ class _PanelMotion(QtCore.QObject):
 
 class Entrance(_PanelMotion):
     """
-    The wardrobe's opening: the rail and the list slide and fade in, then the round buttons. It waits (a moment at
-    most) for the game's sprites. The rest of the loading waits for over (a plain event, as threads use it): it would
-    hold the animation up.
+    The wardrobe's opening: the rail and the list slide and fade in, then the round buttons, once the game's sprites
+    are there; the bars at the bottom fade in along. The rest of the loading waits for over (a plain event), or it would stutter.
     """
 
-    LONGEST_WAIT = 1500  # milliseconds
+    LONGEST_WAIT = 20000  # milliseconds
 
     def __init__(self, dialog, scale):
         super().__init__(dialog, scale, (RAIL_X, RAIL_ALPHA), (LIST_X, LIST_ALPHA),
@@ -234,20 +232,21 @@ class Entrance(_PanelMotion):
 
     def _apply(self, frame):
         self._show(frame, self.state == "playing")
+        self._fade_bars(value(BUTTONS_ALPHA, frame))
+
+    def _fade_bars(self, opacity):
+        dialog = self.dialog
+        for bar in (dialog.view_bar, dialog.action_bar, dialog.sex_switch, dialog.expand_arrow):
+            self._fade(bar, (), opacity)
 
     def _over(self):
         self.state = "done"
         self.over.set()
         self._clear()
+        self._fade_bars(1.0)
 
 
 class Departure(_PanelMotion):
-    """
-    The wardrobe's closing, played when the user closes the window: it stays open meanwhile, then closes. start()
-    says whether it plays. Only the first close waits for it (a second one closes the window at once), and never for
-    long.
-    """
-
     LONGEST = 600  # milliseconds
 
     def __init__(self, dialog, scale):
