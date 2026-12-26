@@ -9,18 +9,15 @@ from __future__ import annotations
 import copy
 import ntpath
 import threading
-import xml.etree.ElementTree as ET
 
 import numpy as np
 from core.caches import Bounded, cache_of
+from core.npk.game_xml import gim_mesh, parse, reader
 
 SEP = "\\"
 RIG_GIMS = {"male": "model\\character\\male\\male_fenli.gim", "female": "model\\character\\female\\female_fenli.gim"}
-# Props shown in their outfit's leisure idle though no file links them, posed by another clip of theirs: Knight of the
-# Bus's bus-stop sign (the game shows it there, spinning on her left). It stands as its victory animation
-# leaves it (its only animation), moved and turned as the arrows of that idle's effect (qsba_jiantou_ani01.gim of
-# qsbs_idlestanding02_f01.sfx, on the root like the sign's socket) turn: they spin around an upright axis there.
-# {(outfit's last name token, prop): (the clip giving its shape, the model and clip it turns with)}. A guess.
+# Props of a leisure idle that no file links to it, posed by another clip of theirs: {(outfit's last name token, prop):
+# (the clip giving its shape, the model and clip it turns with)}. Approximate.
 HELD_IN_LEISURE = {
     ("glqs", "zhanpai"): (
         "shengli_pose_sz_glqs",
@@ -28,6 +25,36 @@ HELD_IN_LEISURE = {
         "idle_xiuxian_glqs_jiantou",
     )
 }
+# The sign's place and spin come from the girl's leisure arrows (qsbs_idlestanding02_f01.sfx); the boy's idle has none
+HELD_SEXES = {("glqs", "zhanpai"): "female"}
+
+
+def _prop(folder: str, name: str, socket: str) -> tuple[str, str]:
+    owner = "girl" if folder.startswith(("female", "hudie")) else "boy"
+    return SEP.join(["model", "character", "appearance", owner, "zhujuedaoju", folder, name + ".gim"]), socket
+
+
+_OWLS = (("2haomaotouying", "mtyzy_maotouying02"), ("3haomaotouying", "mtyzy_maotouying03"),
+         ("4haomaotouying", "mtyzy_maotouying04"))
+# Leisure props no file cues: (sex, clip) -> [(model, socket)]. A socket the sex's rig lacks is taken from the other's.
+# Most are matched by the socket's name and a clip of the same name on the model.
+BORROWED_PROPS = {
+    ("female", "idle_xiuxian_303_lxws"): [_prop("male_303_lxws", "wanjuche", "303_wanjuche")],
+    ("male", "bqb_sz_xggk"): [_prop("male_weapon_77_xggk", "xiangzi", "xggk_xiangzi")],
+    ("female", "idle_xiuxian_hyjxq"): [_prop("female_99_hyjxq", "changchangfandiao", "baozhi_hyjxq")],
+    ("male", "idle_xiuxian_hyjxq"): [_prop("male_99_hyjxq", "changchangfandiao", "baozhi_hyjxq")],
+    ("female", "idle_xiuxian_mtyzy"): [_prop("female_143_mtyzy", *owl) for owl in _OWLS],
+    ("male", "idle_xiuxian_mtyzy"): [_prop("male_143_mtyzy", *owl) for owl in _OWLS],
+    ("female", "idle_xiuxian_sqyd"): [_prop("female_86_sqyd", "shuzhuanghe", "hua_sqyd")],
+    ("male", "idle_xiuxian_sqyd"): [_prop("male_86_sqyd", "shuzhuanghe", "hua_sqyd")],
+    ("female", "idle_xiuxian_wsygy"): [_prop("female_114_wsygy", "huatong", "huatong")],
+    ("male", "idle_xiuxian_wsygy"): [_prop("male_114_wsygy", "dianjita", "dianjita")],
+    ("female", "bqb_sz_fengqing"): [_prop("hudie", "hudie", "hudie_fengqing")],
+}
+# Sheets the idles' effects and ribbons are moved by, not things to see (the effects draw them with their own models):
+# {(outfit's last name token, prop)}
+GUIDES = {("bkqlg", "qunbai"), ("sjzhq", "qunbai"), ("sjzhq", "sidai"), ("ghlg", "texiao"), ("ppg", "xian"),
+          ("gxz", "xiuziyou"), ("gxz", "xiuzizuo")}
 _LOCK = threading.RLock()  # pieces load on several threads; the game files are read one at a time
 SKELETONS = {
     "male": "model\\character\\male\\male_fenli_b72732.skeleton",
@@ -49,11 +76,7 @@ def rig_root(index, sex: str):
         if kept is None or kept[0] is not index:
             found = index.read(RIG_GIMS[sex])
             data = found[0] if found is not None else None
-            root = None
-            if data:
-                end = data.find(b"</NeoX>")
-                root = ET.fromstring(data[: end + len(b"</NeoX>")] if end >= 0 else data)
-            kept = _RIGS[key] = (index, root)
+            kept = _RIGS[key] = (index, parse(data) if data else None)
         return kept[1]
 
 
@@ -126,9 +149,8 @@ class Sockets:
 
     def outfit_clip_props(self, sex: str) -> dict[str, list[tuple[str, str]]]:
         """
-        {leisure clip (lower case): [(model, socket)]} of an outfit's props the rig's Triggers leave out yet the
-        game shows in its leisure idle: a prop of its zhujuedaoju folder with an animation for the clip and a rig
-        socket named <outfit>_<prop>. Plus HELD_IN_LEISURE (posed by held_props).
+        {leisure clip (lower case): [(model, socket)]} of props the rig's Triggers leave out: in the outfit's
+        zhujuedaoju folder, with an animation for the clip and a socket named <outfit>_<prop>. Plus HELD_IN_LEISURE.
         """
         with _LOCK:
             cache = cache_of(self, "_leisure")
@@ -147,12 +169,20 @@ class Sockets:
                         continue
                     outfit, prop, clip = parts[0], parts[1][len("animations_"):], parts[2][: -len(".animation")]
                     token = outfit.lower().rsplit("_", 1)[-1]
+                    if (token, prop.lower()) in GUIDES:
+                        continue
                     shaped = HELD_IN_LEISURE.get((token, prop.lower()))
+                    if shaped is not None and HELD_SEXES.get((token, prop.lower()), sex) != sex:
+                        continue
                     if shaped is not None and clip.lower() == shaped[0]:
                         clip = "idle_xiuxian_" + token  # shown there, posed by held_props
                     elif not clip.lower().startswith("idle_xiuxian"):
                         continue
-                    socket = sockets.get(token + "_" + prop.lower())
+                    # the rig names the socket by the outfit's last word or by its number (303_wanjuche)
+                    words = outfit.lower().split("_")
+                    socket = sockets.get(token + "_" + prop.lower()) or next(
+                        (sockets[w + "_" + prop.lower()] for w in words[1:-1] if w.isdigit()
+                         and w + "_" + prop.lower() in sockets), None)
                     gim = path[: len(head)] + outfit + SEP + prop + ".gim"
                     if socket is None or self.index.locate(gim) is None:
                         continue
@@ -161,6 +191,15 @@ class Sockets:
                         pairs.append((gim, socket))
                     if shaped is not None:
                         held[gim.lower()] = shaped
+                other = "female" if sex == "male" else "male"
+                for (borrower, clip), pairs in BORROWED_PROPS.items():
+                    if borrower != sex:
+                        continue
+                    for gim, socket in pairs:
+                        if socket not in self._socket_table(sex) or self.index.locate(gim) is None:
+                            continue
+                        if (gim, socket) not in result.setdefault(clip, []):
+                            result[clip].append((gim, socket))
                 cache_of(self, "_held")[sex] = held
                 cache[sex] = result
             return cache[sex]
@@ -178,14 +217,16 @@ class Sockets:
             if rig is not None:
                 sockets = rig.find("Sockets")
                 for socket in (sockets if sockets is not None else []):
-                    try:
-                        matrix = np.array(
-                            [float(v) for v in socket.get("MatrixToBone").strip("[]").split(",")]
-                        ).reshape(4, 4)
-                    except (AttributeError, ValueError):
+                    matrix = socket_matrix(socket)
+                    if matrix is None:
                         continue
                     result[socket.get("Name")] = (bone_key(socket.get("BoneName") or "biped"), matrix)
             self._sockets[sex] = result
+            other = "female" if sex == "male" else "male"
+            for (borrower, _clip), pairs in BORROWED_PROPS.items():
+                for _gim, socket in pairs if borrower == sex else ():
+                    if socket not in result and socket in self._socket_table(other):
+                        result[socket] = self._socket_table(other)[socket]
         return self._sockets[sex]
 
     def rest(self, sex: str) -> dict:
@@ -277,9 +318,8 @@ class Sockets:
     @staticmethod
     def _fitting_row(rows, items, sockets, rest):
         """
-        Of the piece's socket rows, the one that puts it nearest its socket's bone (the game lists some
-        models twice: yanjing for origin-modelled glasses, yanjing02 for ones modelled at head height). None
-        when every row would carry it far away: the model is already in character space.
+        Of the piece's socket rows, the one that puts it nearest its socket's bone (some models are listed twice);
+        None when every row would carry it far away: it is already in character space.
         """
         points = [
             np.asarray(item["mesh"].position, float)
@@ -301,7 +341,7 @@ class Sockets:
             if best_distance is None or distance < best_distance:
                 best, best_distance = row, distance
         if best is None:
-            return rows[0]  # sockets unknown: keep the old behaviour (reported later)
+            return rows[0]  # sockets unknown: the first row; the missing socket is reported later
         return best if best_distance <= Sockets.FAR_FROM_BONE else None
 
     def mesh_of(self, path: str) -> str:
@@ -309,26 +349,14 @@ class Sockets:
         with _LOCK:
             key = path.replace("/", "\\").lower()
             if key not in self._meshes:
-                mesh = key
-                if key.endswith(".gim"):
-                    mesh = key[:-4] + ".mesh"
-                    found = self.index.read(path.replace("/", "\\"))
-                    if found is not None:
-                        try:
-                            attribute = ET.fromstring(found[0]).get("Mesh")
-                            if attribute and attribute.lower() != "false":
-                                mesh = attribute.replace("/", "\\").lower()
-                        except ET.ParseError:
-                            pass
-                self._meshes[key] = mesh
+                is_gim = key.endswith(".gim")
+                self._meshes[key] = gim_mesh(reader(self.index), path.replace("/", "\\")).lower() if is_gim else key
             return self._meshes[key]
 
     def bind_offsets(self) -> dict:
         """
-        Reads accessory offsets from the game's role_dress_bind_info table. Wearing some hairstyles (item_type 1) or
-        outfits (item_type 2) shifts accessories with a matching socket_param, such as hats over big hair or brooches
-        onto a coat. Offsets are in the socket bone's own axes, keyed by (socket_param, worn mesh). Colour variants
-        share their piece's mesh, so they share its offsets.
+        Accessory offsets of the role_dress_bind_info table: some hairstyles (item_type 1) and outfits (2) shift
+        accessories with a matching socket_param. In the socket bone's axes, keyed by (socket_param, worn mesh).
         """
         with _LOCK:
             if self._offsets is None:
@@ -388,9 +416,8 @@ _SNAPS: dict = Bounded(17)  # (pieces, clothes, clip): the snapped pieces, kept 
 
 def snap_brooches(library, items, clip=None, times: int = 4) -> list:
     """
-    The items with every socketed brooch pushed along the chest's forward until it rests on the clothes (the spine
-    socket leaves it floating on many outfits). The smallest gap over a few moments of the clip is closed, so it
-    never sinks in; its own pieces move with it. Chosen to match the game by eye, not something the files say.
+    The items with every socketed brooch pushed along the chest's forward until it rests on the clothes. Matched by eye,
+    not read from the files.
     """
     sockets = for_library(library)
     pins = [item for item in items if item.get("socket_bone") and "\\brooch\\" in str(item.get("path") or "").lower()
@@ -563,9 +590,8 @@ def _place(mesh, place: np.ndarray, bone: str, bone_rest: np.ndarray, tag: str):
 
 class PathClip:
     """
-    A prop's clip carried along the effect node that shows it (flying its path while playing its own clip). part:
-    the effect's MeshPart (at(age) -> matrix, None while not playing: prop hidden); starts: cue times in the
-    character clip of duration length. The effect plays once per loop of the clip.
+    A prop's clip carried along the effect node that shows it. part: the effect's MeshPart (at(age) -> matrix, None:
+    prop hidden); starts: cue times in the character clip of duration length. Plays once per loop of the clip.
     """
 
     def __init__(self, prop, part, starts, length: float):
@@ -588,6 +614,103 @@ class PathClip:
         return world if root is None else np.asarray(root, float) @ world
 
 
+def socket_matrix(socket, fallback=None):
+    """
+    A .gim socket's MatrixToBone ("[a, b, ...]": 16 numbers, row vectors) as a 4x4 matrix; fallback when it is
+    missing or can't be read.
+    """
+    values = [v for v in (socket.get("MatrixToBone") or "").strip("[] ").split(",") if v.strip()]
+    try:
+        return np.asarray([float(v) for v in values], float).reshape(4, 4)
+    except ValueError:
+        return fallback
+
+
+def keeps_size(socket) -> bool:
+    """Whether what a socket carries takes its bone's size (BindType: 1 place, 2 turn, 4 size)."""
+    try:
+        return bool(int(socket.get("BindType") or 7) & 4)
+    except ValueError:
+        return True
+
+
+def unscaled(matrix: np.ndarray) -> np.ndarray:
+    """A 4x4 column-vector matrix with its axes made unit long: its place and turn alone."""
+    result = np.array(matrix, float)
+    result[:3, :3] /= np.maximum(np.linalg.norm(result[:3, :3], axis=0), 1e-12)
+    return result
+
+
+class HandHeldClip:
+    """
+    A prop's AttachedClip following the wearer's hands, for bodies other than the one its clip was made for. Against
+    reference (the prop on that body) it moves by how far the hands are from those, each counted by how near it is; past
+    FAR, not at all.
+    """
+
+    NEAR, FAR = 2.5, 4.0
+    # the bones a prop is held by or worn on: the hands and the head
+    HANDS = ("bip001_l_hand", "bip001_r_hand", "bip001_head")
+
+    def __init__(self, attached: "AttachedClip", reference: "AttachedClip", size: float = 1.0):
+        """size: the wearer's height against the clip's (the reference is played at that size too)."""
+        self.attached, self.reference, self.size = attached, reference, float(size)
+        self.name, self.duration = attached.name, attached.duration
+        self.bone_names, self.parents = attached.bone_names, attached.parents
+        self.own = len(attached.prop.bone_names)
+        names = [bone_key(n) for n in attached.character.bone_names]
+        ref_names = [bone_key(n) for n in reference.character.bone_names]
+        self.hands = [(names.index(h), ref_names.index(h)) for h in self.HANDS if h in names and h in ref_names]
+        self.motion = (attached.motion, reference.motion, self.size)
+        self._last = None
+        self._corrections: dict[int, np.ndarray] = {}
+
+    def gap(self, time: float) -> np.ndarray:
+        """How far the prop moves at time: the hands' moves, weighted by their nearness in the reference."""
+        if not self.hands or not self.own:
+            return np.zeros(3)
+        bones = self.reference.world_matrices(time)[: self.own, :3, 3]
+        own_world = self.attached.character.world_matrices(time)
+        ref_world = self.reference.character.world_matrices(time)
+        moves, distances = [], []
+        for own_hand, ref_hand in self.hands:
+            at = ref_world[ref_hand][:3, 3]
+            distances.append(np.linalg.norm(bones - at, axis=1).min())
+            moves.append(own_world[own_hand][:3, 3] - at)
+        distances = np.maximum(np.asarray(distances), 1e-3)
+        weights = (distances.min() / distances) ** 8
+        weights /= weights.sum()
+        reach = np.clip((self.FAR - distances.min() / self.size) / (self.FAR - self.NEAR), 0.0, 1.0)
+        return reach * (weights[:, None] * np.asarray(moves)).sum(axis=0)
+
+    RATE = 60.0  # corrections kept per second of the clip: the reference body is played once, not every frame
+
+    def _correction(self, step: int) -> np.ndarray:
+        """How far each prop bone moves at step / RATE: to where the reference holds it, plus the hands' gap."""
+        found = self._corrections.get(step)
+        if found is None:
+            time = step / self.RATE
+            held = self.reference.world_matrices(time)[: self.own, :3, 3]
+            shown = self.attached.world_matrices(time)[: self.own, :3, 3]
+            found = self._corrections[step] = held + self.gap(time) - shown
+        return found
+
+    def world_matrices(self, time: float, root=None) -> np.ndarray:
+        """As Clip.world_matrices (the last result is kept the same way); don't modify the returned array."""
+        last = self._last
+        if last is None or last[0] != time:
+            world = np.array(self.attached.world_matrices(time), copy=True)
+            at = max(0.0, float(time))
+            looped = getattr(self.attached.character, "loop", True) and (self.duration or 0) > 0
+            at = (at % self.duration if looped else at) * self.RATE
+            step = int(at)
+            blend = at - step
+            correction = self._correction(step) * (1.0 - blend) + self._correction(step + 1) * blend
+            world[: self.own, :3, 3] += correction
+            last = self._last = (time, world)
+        return last[1] if root is None else np.asarray(root, float) @ last[1]
+
+
 class AttachedClip:
     """
     A prop's own clip (the doll of idle_276_sylg, the rose sword of idle_298_fnlg) played on its socket: its bones,
@@ -603,6 +726,8 @@ class AttachedClip:
         self.bone_names = [f"{tag}_{bone_key(n)}" for n in prop.bone_names] + [bone]
         self.parents = [(p if 0 <= p < own else own) for p in prop.parents] + [-1]
         self.duration = character.duration
+        # Clips with equal ones move alike, only their bones' names differ (an effect's copies of one cape)
+        self.motion = (id(character), id(prop), self.socket, self.offset.tobytes())
         self._last = None
 
     def world_matrices(self, time: float, root=None) -> np.ndarray:

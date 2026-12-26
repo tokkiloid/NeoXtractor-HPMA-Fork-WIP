@@ -6,6 +6,7 @@ through accessory_sockets.rig_root. See NOTICE.md.
 """
 from __future__ import annotations
 
+import ntpath
 import re
 import struct
 import xml.etree.ElementTree as ET
@@ -14,6 +15,7 @@ import numpy as np
 
 from core.mesh_converter.character_anim import RIGS
 from core.npk.accessory_sockets import Sockets, rig_root
+from core.npk.game_xml import parse, reader
 from core.npk.stage_export import clean_asset_path
 
 _NUMBER = re.compile(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?", re.I)
@@ -22,10 +24,7 @@ _MIRROR = np.diag([-1.0, 1.0, 1.0, 1.0])
 
 
 def _xml(data):
-    if not data:
-        return None
-    end = data.find(b"</NeoX>")
-    return ET.fromstring(data[:end + len(b"</NeoX>")] if end >= 0 else data)
+    return parse(data) if data else None
 
 
 def _value(text):
@@ -78,6 +77,27 @@ def annotation_times(root):
     return times
 
 
+def piece_event_times(read, gim, root, clip):
+    """
+    The events of a piece's own animation for a clip ({event: [seconds]}, as annotation_times), found through the
+    clip list its .gim (root) names; {} when it has none. read(path) -> bytes or None.
+    """
+    named = root.find("AnimationConfigFile/FileName")
+    value = named.get("Value") if named is not None else None
+    config = ntpath.normpath(ntpath.join(ntpath.dirname(gim), value.replace("/", "\\"))) if value else (
+        gim.rsplit(".", 1)[0] + ".animconfig")
+    try:
+        clips = _xml(read(config))
+        file = next((node.get("FileName") for node in clips.iter("Animation")
+                     if (node.get("Name") or "").lower() == clip.lower()), None) if clips is not None else None
+        if not file:
+            return {}
+        path = ntpath.normpath(ntpath.join(ntpath.dirname(config), file.replace("/", "\\")))
+        return annotation_times(_xml(read(path.rsplit(".", 1)[0] + ".animation")))
+    except (ET.ParseError, ValueError):
+        return {}
+
+
 def sampled_track(data):
     """Read an NTRK path in authored coordinates. Time samples are stored in ms."""
     if not data.startswith(b"NTRK"):
@@ -98,10 +118,7 @@ def sampled_track(data):
 
 def pose_effects(index, sex, clips):
     """Extract effect cues, typed .sfx trees and sampled paths from the local packs."""
-    def read(path):
-        found = index.read(path)
-        return found[0] if found is not None else None
-
+    read = reader(index)
     rig = rig_root(index, sex)  # read once and shared
     if rig is None:
         raise ValueError(f"Character rig could not be read for {sex}.")

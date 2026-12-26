@@ -1,13 +1,11 @@
 """
-The cartoon shading of Harry Potter: Magic Awakened's characters for the 3D view: its Direct3D shaders, how a
-material's settings (core.npk.cartoon_shading) reach them, and loading its textures. The light follows the character,
-not the camera: a hard edge between light and shadow (the ramp), a tinted shadow, a thin line along the edge (the
-mask's blue), highlights (red), an edge light (green), moving lights and glows. Skin is lit evenly, with a shadow
-drawn over one side of the face from its texture coordinates. Colours are lit squared, as in the game.
+The cartoon shading of the game's characters for the 3D view: its shaders, how a material's settings (cartoon_shading)
+reach them, and loading its textures. The light follows the character, not the camera. Colours are lit squared, as in
+the game.
 
-See-through parts are drawn twice: every part's solid pixels with the opaque ones, so that they hide each other
-whatever the order, then the rest blended over them, from the farthest piece to the nearest. Ice and fur have shaders
-of their own, drawn with the blended ones; so have the effect pieces some outfits wear (FX_PIXEL_SHADER).
+See-through parts are drawn twice: their solid pixels with the opaque parts, so that they hide each other in any
+order, then the rest blended, from far to near. Ice, fur and effect pieces (FX_PIXEL_SHADER) have their own shaders,
+drawn with the blended ones.
 """
 
 from __future__ import annotations
@@ -24,16 +22,21 @@ from core.npk.cartoon_shading import (
     FUR,
     FUR_DEFAULTS,
     FX,
+    FX_CLAMP,
     FX_DEFAULTS,
     FX_FIREWORK,
+    FX_FLOW,
     FX_GHOST,
     FX_NOISE,
     FX_MASK,
     FX_FRESNEL,
     FX_FIRE,
+    FX_ADVANCED,
     FX_ALPHA_MASK,
     FX_DISSOLVE,
-    FUR_SHELLS,
+    FX_PAINT,
+    FX_TEXT,
+    FUR_SHELLS,  # noqa: F401  (tests read it here)
     LENS_BASE,
     LENS_TEXTURES,
     FUR_TEXTURES,
@@ -52,6 +55,9 @@ AMBIENT = (136 / 255,) * 3
 
 TEXTURE_SIZE = 2048  # larger textures are shrunk to it
 
+DISSOLVE_TEXTURE = "TexDissolveShape"  # an effect's dissolve on the whole piece (faded_material)
+UNLIT = {"shader": "", "values": {}, "textures": {}, "switches": {"LIGHTING_DISABLE"}, "fades": False}  # its picture as is
+
 # Each texture's shader register (the colour texture is 1; the buffers are 0, 2, 9 and 10)
 SLOTS = {
     "ShadowTex": 3,
@@ -63,11 +69,13 @@ SLOTS = {
     LENS_BASE: 11,
     LENS_TEXTURES[0]: 12,
     LENS_TEXTURES[1]: 13,
+    DISSOLVE_TEXTURE: 14,
 }
 WRAPPED = ("FlowLightMaskTex", "FlowLightNoiseTex", "EmissionTex", LENS_TEXTURES[0])  # the others stop at their edges
 MATERIAL_SLOT, FRAME_SLOT = 9, 10
 LENS_ROWS = 13  # on, then three rows for each of the lens's four layers
-MATERIAL_BYTES, FRAME_BYTES = (22 + LENS_ROWS) * 16, 2 * 16
+FADE_ROW = 22 + LENS_ROWS  # the first of the Material buffer's last three rows (faded_material)
+MATERIAL_BYTES, FRAME_BYTES = (FADE_ROW + 3) * 16, 2 * 16
 
 _BUFFERS = """
 cbuffer Camera : register(b0) { row_major float4x4 view_proj; float4 light_dir; };
@@ -131,6 +139,9 @@ cbuffer Material : register(b9)
     float4 neck_area;
     float4 lens;            // x = a moving lens on the eye
     float4 lens_layer[12];  // per layer: kind, tiling, tiling 2, speed; offset, ring channel, blend; colour, on
+    float4 whole;           // an effect on the whole piece: 1 = playing, opacity, 1 = dissolves, the picture's cut-off
+    float4 burn_near;       // the dissolve's edge colours; w = its width
+    float4 burn_far;        // w = 1: cut out, so what stays is solid under the opacity
 };
 Texture2D tex : register(t1);               SamplerState tex_s : register(s1);
 Texture2D shadow_tex : register(t3);        SamplerState shadow_s : register(s3);
@@ -142,6 +153,7 @@ Texture2D glow_tex : register(t8);          SamplerState glow_s : register(s8);
 Texture2D lens_base_tex : register(t11);    SamplerState lens_base_s : register(s11);
 Texture2D lens_pattern_tex : register(t12); SamplerState lens_pattern_s : register(s12);
 Texture2D lens_ring_tex : register(t13);    SamplerState lens_ring_s : register(s13);
+Texture2D dissolve_tex : register(t14);     SamplerState dissolve_s : register(s14);
 
 // Where a lens layer reads its pattern at time t (seconds, as the game's, starting again every 100)
 float2 lens_uv(float2 uv, float4 a, float2 offset, float t)
@@ -240,6 +252,8 @@ float4 main(VSOut i) : SV_Target
         ramp = float2(smoothstep(0.0, max(shadow_color.w, 1e-5), facing_light - edge.w), 1.0);
     if (alpha < (extra.w > 0.5 ? 0.004 : params.y))
         discard;
+    if (burn_far.w > 0.5)
+        alpha = 1.0;
 
     float3 lit = lerp(shadow, light_color.rgb, ramp.x * open);
     lit = face_color.w > 0.5 ? float3(1.0, 1.0, 1.0) : lerp(shadow * shadow, lit, ramp.y);
@@ -284,6 +298,22 @@ float4 main(VSOut i) : SV_Target
         result *= lerp(face_color.rgb * face_color.rgb, 1.0, face);
     result = saturate(sqrt(max(result, 0.0)));
     result = lerp(result, float3(1.0, 0.62, 0.15), params.z * 0.35);
+    if (whole.x > 0.5)
+    {
+        if (whole.z > 0.5)  // cartoon_simple_dissolve: gone where the picture is past the cut-off, with a coloured edge
+        {
+            float t = dissolve_tex.SampleLevel(dissolve_s, i.uv, 0).r - whole.w;
+            t = clamp(t / max(burn_near.w, 0.0001), -1.0, 1.0);
+            float left = 0.5 - 0.5 * t;
+            float edge_a = t < -0.5 ? (t + 1.0) * 2.0 : (t > 0.5 ? (1.0 - t) * 2.0 : 1.0);
+            float3 burn = lerp(burn_near.rgb, burn_far.rgb, saturate(t + 0.5));
+            result = burn * edge_a + result * left * (1.0 - edge_a);
+            alpha = saturate(alpha * left + edge_a);
+        }
+        alpha *= whole.y;
+        if (alpha < 0.004)  // it hides what is behind it: not where nothing is left of it
+            discard;
+    }
     return float4(result, alpha);
 }
 """
@@ -377,10 +407,8 @@ def ice_data(shading: dict, ready) -> np.ndarray:
     return np.array(rows, np.float32)
 
 
-# The game's fur (cartoon_fur), shorter: the part is drawn as FUR_SHELLS copies at once (instances), each pushed further
-# out along its normal, bent towards the fur's direction. The first is solid; the others show only where the noise
-# texture is bright enough, less so the further out they are, and get the fur's own shade and edge light. Unlike the
-# other cartoon shaders, the game's fur does not square its colours. Drawn blended, from the inside out.
+# The game's fur (cartoon_fur), shorter: FUR_SHELLS copies (instances), each pushed further out. The first is solid;
+# the others show only where the noise is bright enough. Unlike the others it does not square its colours.
 _FUR_BUFFERS = """
 cbuffer Camera : register(b0) { row_major float4x4 view_proj; float4 light_dir; };
 cbuffer Draw : register(b2) { row_major float4x4 model; float4 base_color; float4 params; };
@@ -509,9 +537,8 @@ def fur_data(shading: dict, ready) -> np.ndarray:
     return np.array(rows, np.float32)
 
 
-# The effect shaders of some outfit pieces, shorter, one function each (cartoon_shading.FX_KINDS); p[0].x picks it.
-# Pictures move by the view's clock (eye.w). Like the game's, most give their colour as a square root; alpha_mask,
-# dissolve and ghost fade do not. Drawn blended over the solid parts, or adding light (FX_GLOW_MODES).
+# The effect shaders of some pieces, shorter; p[0].x picks one (cartoon_shading.FX_KINDS). Most give their colour as a
+# square root, as the game's do; alpha_mask, dissolve and ghost fade do not.
 FX_PIXEL_SHADER = (
     _BUFFERS
     + """
@@ -541,11 +568,14 @@ float4 main(VSOut i) : SV_Target
         float m = third_tex.Sample(third_s, uv).r;
         result = float4(sqrt(max(p[5].rgb * c.rgb * c.rgb * p[1].y, 0.0)), saturate(p[1].y * p[1].z * c.a * m * m));
     }
-    else if (kind < 2.5)  // harry_masktex: a scrolling picture faded by a scrolling mask's blue
+    else if (kind < 2.5 || kind > 11.5)  // harry_masktex: a scrolling picture faded by a scrolling mask's blue
     {
         float4 c = main_tex.Sample(main_s, uv * p[2].xy + p[4].xy + p[2].zw * time);
-        float m = second_tex.Sample(second_s, uv * p[3].xy + p[4].zw + p[3].zw * time).b;
-        result = float4(sqrt(max(c.rgb * c.rgb * p[5].rgb * p[1].x, 0.0)), saturate(m * m * c.a * p[1].x));
+        float4 m = second_tex.Sample(second_s, uv * p[3].xy + p[4].zw + p[3].zw * time);
+        bool paint = kind > 11.5;  // harry_firework_paint: the second picture's own colours and alpha
+        float3 tint = paint ? m.rgb * m.rgb : float3(1.0, 1.0, 1.0);
+        result = float4(sqrt(max(c.rgb * c.rgb * p[5].rgb * tint * p[1].x, 0.0)),
+                        saturate((paint ? m.a : m.b * m.b) * c.a * p[1].x));
     }
     else if (kind < 3.5)  // harry_fresnel: shows towards its edges (or away from them, inverted)
     {
@@ -589,6 +619,48 @@ float4 main(VSOut i) : SV_Target
         float rim = saturate(pow(saturate(1.0 - abs(dot(n, view))), p[1].x));
         result = float4(c.rgb + saturate(p[6].rgb * rim * p[1].y), saturate(c.a * lerp(low, lifted, p[2].y) * p[2].x));
     }
+    else if (kind > 10.5)  // fx_text_anim: words in cells, each turning, waving and stirred by a noise picture
+    {
+        float2 cells = float2(p[1].y, p[1].x), cell = floor(uv * cells), middle = (cell + 0.5) / cells;
+        float random = frac(sin(floor(cell.x * cell.x * cell.x + p[4].z + cell.y) * 12345.58) * 7658.76);
+        float swing = lerp(sin(time) * cos(time * p[2].x), -sin(time) * cos(time * p[2].x), random);
+        float s, k;
+        sincos(radians(p[1].w * swing), s, k);
+        float2 d = (uv - middle) * p[1].z;
+        float2 at = float2(k * d.x + s * d.y, k * d.y - s * d.x) + middle;
+        float noise = second_tex.Sample(second_s, uv * p[2].w + time * p[3].y).r;
+        at += noise * p[3].x + float2(sin(time * random) * cos(time), -sin(time) * cos(time * random)) * p[2].y;
+        float word = main_tex.Sample(main_s, at).r;
+        float trail = main_tex.Sample(main_s, at + noise * p[3].x).r * 2.0 * noise;
+        float order = saturate((cells.x * cell.y + cell.x) / (cells.x * cells.y));
+        float shown = smoothstep(1.0 - p[4].y, 1.0, 1.0 - order) / max(p[4].x, 1e-5);
+        shown = saturate(shown * (1.0 - frac(uv.x * cells.x)));
+        result = float4(lerp(p[5].rgb, p[6].rgb, smoothstep(p[2].z, 1.0, trail)),
+                        saturate((word * p[3].z + trail * p[3].w) * shown));
+    }
+    else if (kind > 9.5)  // fx_advanced: a moved, turned picture under a mask, both maybe wobbled by a noise picture
+    {
+        float2 wobble = p[6].x * second_tex.Sample(second_s, uv * p[4].xy + p[4].zw * time).xy;
+        float s, k;
+        sincos(radians(p[3].x), s, k);
+        float2 at = uv * p[2].xy + p[2].zw - 0.5;
+        at = float2(at.x * k - at.y * s, at.x * s + at.y * k) + 0.5 + p[3].yz * time + wobble * p[6].y;
+        float4 c = main_tex.Sample(main_s, at);
+        float m = third_tex.Sample(third_s, uv * p[7].xy + p[7].zw + p[6].zw * time + wobble).r;
+        float a = p[1].x > 1.0 ? c.a * m * p[3].w : (p[1].x + m <= 0.99 ? 0.0 : c.a);
+        result = float4(c.rgb * p[5].rgb * p[1].y, saturate(a));
+    }
+    else if (kind > 8.5)  // fx_flow_anim: a light running over a masked place, an edge glow, fading out downwards
+    {
+        float4 c = main_tex.Sample(main_s, uv);
+        float3 flow = second_tex.Sample(second_s, (uv + p[3].xy * time) * p[3].zw).rgb * p[5].rgb;
+        flow *= third_tex.Sample(third_s, uv).r * p[2].z;
+        float low = pow(saturate(i.world.y / max(p[1].z, 1e-4)), p[1].w);
+        float lifted = pow(saturate((i.world.y - model[3].y) / max(p[1].z, 1e-4)), p[1].w);
+        float rim = saturate(pow(saturate(1.0 - abs(dot(n, view))), p[1].x));
+        result = float4(c.rgb + flow + saturate(p[6].rgb * rim * p[1].y),
+                        saturate(c.a * lerp(low, lifted, p[2].y) * p[2].x));
+    }
     else  // harry_firework: a picture over the screen, hopping, shown past a cut-off in steps towards the edges
     {
         float4 placed = mul(float4(i.world, 1.0), view_proj);
@@ -602,6 +674,7 @@ float4 main(VSOut i) : SV_Target
         float shown = ceil((lit.r - p[2].x) * levels) / levels * p[1].z * p[2].z;
         result = float4(sqrt(max(lit * p[5].rgb * p[1].z, 0.0)), saturate(edge * shown));
     }
+    result.a *= p[0].w;  // an effect node's AlphaMtl
     if (result.a <= 0.002)
         discard;
     result.rgb = lerp(saturate(result.rgb), float3(1.0, 0.62, 0.15), params.z * 0.35);
@@ -620,7 +693,8 @@ def fx_data(shading: dict) -> np.ndarray:
         value = tuple(v[name]) + (1.0,) * (4 - len(v[name]))
         return list(value[:4])
 
-    rows = [[float(kind), float(shading.get("glows", False)), 0.0, 0.0]]
+    # opacity: an effect node's AlphaMtl (sfx_effects.node_look)
+    rows = [[float(kind), float(shading.get("glows", False)), 0.0, float(shading.get("opacity", 1.0))]]
     if kind == FX_NOISE:
         c = colour("color")
         rows += [
@@ -630,7 +704,17 @@ def fx_data(shading: dict) -> np.ndarray:
             [v["tex_offset_u"], v["tex_offset_v"], 0.0, 0.0],
             c,
         ]
-    elif kind == FX_MASK:
+    elif kind == FX_CLAMP:  # harry_tex_noise's sums with nothing moving
+        c = colour("color")
+        rows[0][0] = float(FX_NOISE)
+        rows += [
+            [0.0, v["brightness"], c[3], 1.0],
+            [v["uv_scalar_u"], v["uv_scalar_v"], 1.0, 1.0],
+            [0.0] * 4,
+            [v["uv_offset_u"], v["uv_offset_v"], 0.0, 0.0],
+            c,
+        ]
+    elif kind in (FX_MASK, FX_PAINT):
         rows += [
             [v["a_brightness"], 0.0, 0.0, 0.0],
             [v["a_tex_scale_u"], v["a_tex_scale_v"], v["a_tex_speed_u"], v["a_tex_speed_v"]],
@@ -682,6 +766,37 @@ def fx_data(shading: dict) -> np.ndarray:
             [v["tint"], v["tint"] * 0.5, v["speedx"], v["speedy"]],
             [0.0] * 4,
             c,
+        ]
+    elif kind == FX_FLOW:
+        # Without both its pictures no light runs (approximate: what the game puts in an empty slot isn't known)
+        runs = all(shading["textures"].get(name) for name in ("FlowLightNoiseTex", "FlowLightMaskTex"))
+        rows += [
+            [v["_Power"], v["_Intensity"], v["_FadeDistanceIntensity"], v["_FadePower"]],
+            [v["_Opacity"], v["_StaticHeight"], v["FlowLightIntensity"] if runs else 0.0, 0.0],
+            [v["FlowLightSpeedU"], v["FlowLightSpeedV"], v["FlowLightNoiseTillingU"], v["FlowLightNoiseTillingV"]],
+            [0.0] * 4,
+            colour("MainColor"),
+            colour("_RimColor"),
+        ]
+    elif kind == FX_ADVANCED:
+        wobbles = v["tex_noise_str"] if "DISTORTION_ENABLE" in shading.get("switches", ()) else 0.0
+        rows += [
+            [v["threshold"], v["emissive"], 0.0, 0.0],
+            [v["base_tex_tile_u"], v["base_tex_tile_v"], v["base_tex_offset_u"], v["base_tex_offset_v"]],
+            [v["base_tex_rotation"], v["u_speed"], v["v_speed"], v["alpha"]],
+            [v["noise_scalar_u"], v["noise_scalar_v"], v["tex_noise_speedx"], v["tex_noise_speedy"]],
+            colour("tint_color"),
+            [wobbles, v["distortion_base_str"], v["u_speed1"], v["v_speed1"]],
+            [v["mask_tex_scale_u"], v["mask_tex_scale_v"], v["mask_tex_offset_u"], v["mask_tex_offset_v"]],
+        ]
+    elif kind == FX_TEXT:
+        rows += [
+            [v[name] for name in ("GridRowNum", "GridColNum", "TextScale", "RotateAngle")],
+            [v[name] for name in ("RotateSpeed", "WaveScale", "ColorLerp", "NoiseTiling")],
+            [v[name] for name in ("NoiseScale", "NoiseSpeed", "TextAlpha", "TrailingAlpha")],
+            [v["ShowUpSolfScale"], v["ShowUpScale"], v["RotateRandSeed"], 0.0],
+            colour("MainColor"),
+            colour("SecondColor"),
         ]
     elif kind == FX_GHOST:
         rows += [
@@ -753,8 +868,31 @@ def material_data(shading: dict, ready, fades=False) -> np.ndarray:
         values["EarShadowUV"],
         values["NeckShadowUV"],
         *lens_data(shading.get("lens"), ready),
+        *([[0.0] * 4] * 3),  # faded_material's
     ]
     return np.array(rows, np.float32)
+
+
+def faded_material(rows: np.ndarray, shader, look, solid: bool, ready) -> np.ndarray:
+    """
+    A part's Material buffer while an effect plays on the whole piece. look: (opacity, dissolve), as
+    sfx_effects.ShaderControl.look gives it; solid: the part is cut out or opaque, not see-through by its picture.
+    """
+    opacity, dissolve = look
+    rows = rows.copy()
+    if shader == FX:
+        rows[0, 3] *= opacity
+    elif shader == ICE:
+        rows[3, 1] *= opacity
+    elif shader != FUR:  # fur has no opacity of its own: the view leaves it out when it is mostly gone
+        rows[FADE_ROW] = (1.0, opacity, 0.0, 0.0)
+        rows[FADE_ROW + 2, 3] = float(solid)
+        if dissolve is not None and DISSOLVE_TEXTURE in ready:
+            cut_off, width, near, far = dissolve
+            rows[FADE_ROW, 2:] = (1.0, cut_off)
+            rows[FADE_ROW + 1] = (*near, width)
+            rows[FADE_ROW + 2, :3] = far
+    return rows
 
 
 def lens_data(layers, ready) -> list:
@@ -794,6 +932,10 @@ def is_moving(shading: dict, ready) -> bool:
         values = {**FX_DEFAULTS[shading["kind"]], **shading["values"]}
         if shading["kind"] == FX_FIREWORK:  # it hops by the clock
             return bool(values.get("firespeed"))
+        if shading["kind"] == FX_TEXT:
+            return True
+        if shading["kind"] == FX_FLOW:  # only with something to run over it
+            return bool(shading["textures"].get("FlowLightNoiseTex") and shading["textures"].get("FlowLightMaskTex"))
         return any(values.get(name) for name in FX_SPEEDS)
     if shading.get("lens") and LENS_BASE in ready and LENS_TEXTURES[0] in ready and lens_moves(shading["lens"]):
         return True
@@ -865,7 +1007,12 @@ class Shading(QtCore.QObject):
         plan, paths, own = [], set(), {}
         for obj, parts in shadings:
             for part, shading in zip(obj.parts, parts):
+                dissolve = getattr(obj, "dissolve_picture", None)
+                if dissolve and shading is None:
+                    shading = UNLIT  # the plain look can't dissolve
                 wanted = wanted_textures(shading) if shading is not None else {}
+                if dissolve and shading["shader"] not in (ICE, FUR, FX):
+                    wanted[DISSOLVE_TEXTURE] = dissolve
                 for name, image in ((shading or {}).get("images") or {}).items():
                     if id(image) not in self._own:  # held, so that ids stay unique
                         self._own_count += 1
