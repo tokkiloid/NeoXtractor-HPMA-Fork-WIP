@@ -443,7 +443,6 @@ class SceneRenderWidget(QtWidgets.QRhiWidget, CameraController):
         self._bone_vbuf = None
         self._bone_vertices = 0
         self.show_grid = True
-        self.spin_only = False  # a drag only turns the character round; no zoom, pan or keys (the tailor screen)
         self.frame_interval = 0  # milliseconds between an animation's frames (0: every screen refresh)
         self.kept_textures: set[str] = set()  # kept even while no part uses them
         self._cartoon = None  # the cartoon shading's pipelines and buffers (None: not available)
@@ -453,7 +452,7 @@ class SceneRenderWidget(QtWidgets.QRhiWidget, CameraController):
         self._frame_timer.timeout.connect(self.update)
         # A picture filling the view behind the objects, and over them at the veil's opacity (to fade them in)
         self._backdrop = {"image": None, "dirty": False, "veil": 0.0, "tex": None, "quad": None, "layers": []}
-        # A room behind the character (flat_stage), with its own camera
+        # A room behind the character (flat_stage, tailor_room), with its own camera
         self.stage: flat_stage.FlatStage | None = None
         self.stage_camera: flat_stage.StageCamera | None = None
         self._stage_gpu: dict = {}
@@ -467,14 +466,16 @@ class SceneRenderWidget(QtWidgets.QRhiWidget, CameraController):
             self.update()
 
     def set_stage(self, stage: flat_stage.FlatStage | None, objects=None):
-        """Show a flat stage behind the character, or None for the free camera and the grid."""
+        """Show a stage behind the character, or None for the free camera and the grid."""
         if stage is self.stage:
             return
         self._release_stage()
         self.stage = stage
-        self.stage_camera = flat_stage.StageCamera(stage) if stage is not None else None
+        before, self.stage_camera = self.stage_camera, stage.camera() if stage is not None else None
         self._keyboard_pressed_keys.clear()
-        self.focus(objects)
+        if before is None or self.stage_camera is not before:
+            self.focus(objects)
+        self.update()
 
     def set_backdrop(self, image: QtGui.QImage):
         """Show a picture behind the objects (an opaque view that looks see-through over what it pictures); None: none."""
@@ -576,7 +577,7 @@ class SceneRenderWidget(QtWidgets.QRhiWidget, CameraController):
     def focus(self, objects=None):
         bounds = self.scene_bounds(objects)
         if self.stage_camera is not None:  # the whole character, seen from the front
-            self.camera.yaw = 0.0
+            self.camera.yaw = self.stage_camera.front
             self.stage_camera.reset(None if bounds is None else float(bounds[1][1]))
             self.stage_camera.place(self.camera)
         elif bounds is None:
@@ -1087,20 +1088,22 @@ class SceneRenderWidget(QtWidgets.QRhiWidget, CameraController):
             return
         if not gpu:
             Type, Usage = QtGui.QRhiBuffer.Type, QtGui.QRhiBuffer.UsageFlag
-            gpu["tex"] = self._rhi.newTexture(QtGui.QRhiTexture.Format.RGBA8, stage.image.size())
-            gpu["vbuf"] = self._rhi.newBuffer(Type.Immutable, Usage.VertexBuffer, stage.vertices.nbytes)
-            gpu["ibuf"] = self._rhi.newBuffer(Type.Immutable, Usage.IndexBuffer, stage.indices.nbytes)
+            for n, (image, vertices, indices) in enumerate(stage.layers):
+                gpu[f"tex{n}"] = self._rhi.newTexture(QtGui.QRhiTexture.Format.RGBA8, image.size())
+                gpu[f"vbuf{n}"] = self._rhi.newBuffer(Type.Immutable, Usage.VertexBuffer, vertices.nbytes)
+                gpu[f"ibuf{n}"] = self._rhi.newBuffer(Type.Immutable, Usage.IndexBuffer, indices.nbytes)
             gpu["ubuf"] = self._rhi.newBuffer(Type.Dynamic, Usage.UniformBuffer, 96)
             if not all(resource.create() for resource in gpu.values()):
                 get_logger().error("Could not create the stage's picture")
                 self._release_stage()
                 self.stage = self.stage_camera = None
                 return
-            gpu["srb"] = self._mesh_srb(gpu["ubuf"], gpu["tex"])
-            updates.uploadTexture(gpu["tex"], stage.image)
-            updates.uploadStaticBuffer(gpu["vbuf"], _blob(stage.vertices))
-            updates.uploadStaticBuffer(gpu["ibuf"], _blob(stage.indices))
-        model = flat_stage.picture_matrix(self.camera, grow).T.reshape(-1)
+            for n, (image, vertices, indices) in enumerate(stage.layers):
+                gpu[f"srb{n}"] = self._mesh_srb(gpu["ubuf"], gpu[f"tex{n}"])
+                updates.uploadTexture(gpu[f"tex{n}"], image)
+                updates.uploadStaticBuffer(gpu[f"vbuf{n}"], _blob(vertices))
+                updates.uploadStaticBuffer(gpu[f"ibuf{n}"], _blob(indices))
+        model = stage.matrix(self.camera, grow).T.reshape(-1)
         data = np.concatenate([model, [1.0, 1.0, 1.0, 1.0], [1.0, 0.0, 0.0, 0.0]]).astype(np.float32)
         updates.updateDynamicBuffer(gpu["ubuf"], 0, 96, _blob(data))
 
@@ -1131,9 +1134,10 @@ class SceneRenderWidget(QtWidgets.QRhiWidget, CameraController):
         gpu = self._stage_gpu
         cb.setGraphicsPipeline(self._blended)
         cb.setViewport(viewport)
-        cb.setShaderResources(gpu["srb"])
-        cb.setVertexInput(0, [(gpu["vbuf"], 0)], gpu["ibuf"], 0, index_format)
-        cb.drawIndexed(len(self.stage.indices), 1, 0)
+        for n, (_image, _vertices, indices) in enumerate(self.stage.layers):
+            cb.setShaderResources(gpu[f"srb{n}"])
+            cb.setVertexInput(0, [(gpu[f"vbuf{n}"], 0)], gpu[f"ibuf{n}"], 0, index_format)
+            cb.drawIndexed(len(indices), 1, 0)
         if self.stage.shadow_opacity <= 0 or not self._start_shadow():
             return
         cb.setGraphicsPipeline(self._shadow_pipeline)
@@ -1356,12 +1360,7 @@ class SceneRenderWidget(QtWidgets.QRhiWidget, CameraController):
         self.update()
 
     def mouseMoveEvent(self, event):
-        if self.spin_only:
-            moved = event.position() - self._last_mouse_pos
-            self._last_mouse_pos = event.position()
-            if self._mouse_pressed_buttons[QtCore.Qt.MouseButton.LeftButton]:
-                self.camera.yaw = (self.camera.yaw + moved.x() * 0.5) % 360.0
-        elif self.stage_camera is not None:
+        if self.stage_camera is not None:
             self._stage_dragged(event)
         else:
             self._camera_mouse_moved_event(event)
@@ -1371,14 +1370,14 @@ class SceneRenderWidget(QtWidgets.QRhiWidget, CameraController):
         """On a stage, a drag turns the character; with the right button it looks up or down, once close enough."""
         moved = event.position() - self._last_mouse_pos
         self._last_mouse_pos = event.position()
-        if self._mouse_pressed_buttons[QtCore.Qt.MouseButton.LeftButton]:
-            self.camera.yaw = (self.camera.yaw + moved.x() * 0.5) % 360.0
-        elif self._mouse_pressed_buttons[QtCore.Qt.MouseButton.RightButton]:
+        left = self._mouse_pressed_buttons[QtCore.Qt.MouseButton.LeftButton]
+        if left:
+            turned = self.stage_camera.turned(moved.x(), max(1, self.height()))
+            self.camera.yaw = (self.camera.yaw + turned) % 360.0
+        if self.stage_camera.one_button if left else self._mouse_pressed_buttons[QtCore.Qt.MouseButton.RightButton]:
             self.stage_camera.look(moved.y() / max(1, self.height()))
 
     def wheelEvent(self, event):
-        if self.spin_only:
-            return
         if self.stage_camera is not None:
             self.stage_camera.zoom(event.angleDelta().y() / 120.0)
         else:
@@ -1386,8 +1385,6 @@ class SceneRenderWidget(QtWidgets.QRhiWidget, CameraController):
         self.update()
 
     def keyPressEvent(self, event):
-        if self.spin_only:
-            return
         if event.key() == QtCore.Qt.Key.Key_F:
             self.focus()
         if self.stage_camera is None:  # the other keys move or turn the camera, which a flat room can't follow

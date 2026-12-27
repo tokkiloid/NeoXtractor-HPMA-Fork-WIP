@@ -41,6 +41,13 @@ class FlatStage:
         self.across = max(1.0, float(min(-low[0], high[0])))  # to its nearer side edge from the camera's line
         self.bottom, self.top = float(low[1]), float(high[1])
         self.depth = -float(low[2])  # how far behind the character it is
+        self.layers = [(self.image, self.vertices, self.indices)]
+
+    def camera(self) -> StageCamera:
+        return StageCamera(self)
+
+    def matrix(self, camera, grow: float) -> np.ndarray:
+        return picture_matrix(camera, grow)
 
 
 def load_stage(index, key: str) -> FlatStage | None:
@@ -110,6 +117,8 @@ class StageCamera:
     distance, so the feet stay in place on the painted floor; closer, it rises towards the face, or lower by `lift`.
     """
 
+    front = 0.0  # the turn that sees the character from the front, degrees
+    one_button = False  # looking higher or lower is the right button's
     FOOT_SLOPE = 0.34  # the camera's height for each unit of distance: the feet are near the view's lower edge
     HEAD_SLOPE = 0.352  # the top of the head this far above the camera for each unit: near its upper edge
     NEAREST = 6.0
@@ -159,6 +168,10 @@ class StageCamera:
         if high - low > 1e-3:
             seen = 2 * math.tan(math.radians(45) / 2) * self.distance
             self.lift = min(max(self.lift + share * seen / (high - low), 0.0), 1.0)
+
+    def turned(self, pixels: float, _height: int) -> float:
+        """How many degrees a drag of this many pixels, in a view this high, turns the character."""
+        return pixels * 0.5
 
     def place(self, camera) -> float:
         """Put the camera in its place; returns how much the picture must grow to fill a very wide view (1: none)."""

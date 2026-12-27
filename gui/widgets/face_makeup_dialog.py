@@ -5,7 +5,6 @@ dye, outfit and accessories), preview it in 3D and export it as GLB / PMX / OBJ.
 
 from __future__ import annotations
 
-import math
 import ntpath
 import os
 import re
@@ -927,7 +926,8 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
         self.tailor.sharing.common = lambda name: _sprite(self.sprites, name)
         self.tailor.sharing.name_of = self._outfit_named
         self.tailor.left.connect(self._close_tailor)
-        self.tailor.loaded.connect(self._place_tailor_camera)
+        self.tailor.loaded.connect(self._show_shop)
+        self.tailor.shop_drawn.connect(self._show_shop)
         self._tailor_hidden = None  # the widgets the tailor screen hid, while it is open
         self._tailor_ahead = False  # its loading ahead of time was asked for
         self._tailor_timer = QtCore.QTimer(self, singleShot=True, interval=1500)  # once the outfit itself has loaded
@@ -1726,8 +1726,8 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
         threading.Thread(target=load_stage_worker, args=args, daemon=True).start()
 
     def _stage_loaded(self, key, stage):
-        if key != self.stage_actions.checkedAction().data():
-            return  # another one was picked meanwhile
+        if key != self.stage_actions.checkedAction().data() or self._tailor_hidden is not None:
+            return  # another one was picked meanwhile, or the tailor's shop is shown (it is read again after)
         self.view3d.set_stage(stage, self.objects3d)
         if stage is None:  # it can't be read: None is what shows (the choice stays saved, for the next time)
             next(action for action in self.stage_actions.actions() if not action.data()).setChecked(True)
@@ -1781,20 +1781,14 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
         if self.view3d is not None:
             self.view3d.set_covered(0)
             self.view3d.set_stage(None, self.objects3d)
-            self.tailor.backdrop.connect(self.view3d.set_backdrop)
         self.tailor.setGeometry(self.tailor.parentWidget().rect())
         self.tailor.show()
         self.tailor.raise_()
-        self.tailor._send_backdrop()  # pylint: disable=protected-access
         if self.view3d is not None:
             camera = self.view3d.camera
             self._camera_before_tailor = (camera.yaw, camera.pitch, camera.roll, camera.pos(), camera.dist, camera.fov_y,
                                           camera.perspective)
-            self._grid_before_tailor = self.view3d.show_grid
-            self.view3d.show_grid = False  # the game's room, not the editor's floor grid
-            self.view3d.spin_only = True  # as in the game: the character turns round, the camera stays
-        self._tailor_camera_size = None
-        self._place_tailor_camera()
+        self._show_shop()
 
     def _show_in_tailor(self, colormap):
         self.tailor.set_outfit(colormap, self.outfit_dyes.get(self._worn_dye_key()), self._outfit_title())
@@ -1817,30 +1811,10 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
         text = item_text(clothes, row) if clothes is not None and clothes.count() else ""
         return re.split(r"\s+[\u00b7|]\s+", text)[0].strip()
 
-    def _place_tailor_camera(self):
-        """
-        The 3D view's camera where the game's tailor screen has its own (tailor_room's camera_27). Again only when the
-        screen's size changes, so turning the character stays.
-        """
-        if self.view3d is None or self._tailor_hidden is None or not self.objects3d:
-            return
-        size = (self.tailor.width(), self.tailor.height())
-        seen = self.tailor.camera
-        if seen is None or size == self._tailor_camera_size:
-            return
-        self._tailor_camera_size = size
-        eye, ahead = seen["eye"], seen["forward"]
-        flat = math.hypot(ahead[0], ahead[2])
-        # it turns round the character's upright axis: look at the point of the view's middle nearest to that
-        distance = -(eye[0] * ahead[0] + eye[2] * ahead[2]) / (flat * flat)
-        camera = self.view3d.camera
-        camera.perspective, camera.fov_y = True, seen["fov"]
-        camera.yaw = math.degrees(math.atan2(ahead[0], -ahead[2]))
-        camera.pitch = math.degrees(math.asin(-ahead[1]))
-        camera.roll = 0.0
-        camera.focus([0.0, float(eye[1] + ahead[1] * distance), 0.0])  # (focus sets the distance to its least)
-        camera.dist = float(distance)
-        self.view3d.update()
+    def _show_shop(self):
+        """The tailor's shop behind the character, with its camera (dark until it is drawn)."""
+        if self.view3d is not None and self._tailor_hidden is not None and self.tailor.shop is not None:
+            self.view3d.set_stage(self.tailor.shop, self.objects3d)
 
     def _close_tailor(self):
         if self._tailor_hidden is None:
@@ -1850,13 +1824,7 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
         for widget in hidden:
             widget.show()
         if self.view3d is not None:
-            try:
-                self.tailor.backdrop.disconnect(self.view3d.set_backdrop)
-            except (RuntimeError, TypeError):
-                pass
-            self.view3d.set_backdrop(None)
-            self.view3d.spin_only = False
-            self.view3d.show_grid = getattr(self, "_grid_before_tailor", True)
+            self.view3d.set_stage(None, self.objects3d)
             before = getattr(self, "_camera_before_tailor", None)
             if before is not None:  # the camera as it was before the tailor
                 camera = self.view3d.camera
@@ -1881,7 +1849,7 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
             self.view3d.set_covered(0)
         self.tailor.setGeometry(self.tailor.parentWidget().rect())
         self.tailor.raise_()
-        self._place_tailor_camera()
+        self._show_shop()
 
     def _worn_outfit(self) -> str | None:
         """The worn outfit's mesh path (shown, not hidden), or None."""
@@ -2705,7 +2673,7 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
         items, clip, groups = self._scene_items()
         self._set_layers(*groups)
         items = [item for item in items if item["name"] not in self.layers.hidden]
-        if not self.objects3d and not hasattr(self, "_grid_before_tailor"):
+        if not self.objects3d:
             self.view3d.show_grid = True
         self.objects3d = self._sync_objects(self.view3d, items, clip)
         self._update_effects(clip, items)

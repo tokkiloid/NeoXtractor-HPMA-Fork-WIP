@@ -375,8 +375,8 @@ class TailorScreen(QtWidgets.QWidget):
     left = QtCore.Signal()
     save_requested = QtCore.Signal()
     told = QtCore.Signal(str)
-    backdrop = QtCore.Signal(object)
-    loaded = QtCore.Signal()  # the screen is ready, and camera is known
+    loaded = QtCore.Signal()  # the screen is ready, and shop is known
+    shop_drawn = QtCore.Signal()
 
     def __init__(self, fonts: dict | None = None, parent=None):
         super().__init__(parent)
@@ -387,8 +387,9 @@ class TailorScreen(QtWidgets.QWidget):
         self.placed: list = []
         self.back: list = []  # the back arrow's nodes and Confirm Design's, each in its own layout
         self.confirm: list = []
-        self.camera: dict | None = None  # where the game's camera is (tailor_room.view_of_player, and its fov)
-        self.room = None  # the shop's picture (QImage), once drawn
+        self.camera = None  # how the game's camera moves (tailor_room.RoomCamera)
+        self.shop = None  # the shop as a stage (tailor_room.Room): dark until it is drawn
+        self.drawn = False
         self.by_path: dict = {}
         self.sprites: dict[str, QtGui.QPixmap] = {}
         self.spools: list = []  # rendered views
@@ -477,10 +478,10 @@ class TailorScreen(QtWidgets.QWidget):
                             get_logger().debug("Tailor: could not draw the spool", exc_info=True)
                             spools.append(None)
                         wanted.wait(REST)
-                from gui.widgets.tailor_room import read_camera, view_of_player
+                from gui.widgets.tailor_room import make_room, read_camera
 
-                matrix, fov = read_camera(index)
-                self.camera = {**view_of_player(matrix), "fov": fov}
+                self.camera = read_camera(index)
+                self.shop = make_room(None, self.camera)
                 result = (cache, back, confirm, sprites, spools, particles, shaded)
             except Exception:
                 get_logger().warning("Tailor: could not read the screen", exc_info=True)
@@ -490,9 +491,9 @@ class TailorScreen(QtWidgets.QWidget):
             except RuntimeError:
                 return
             try:
-                from gui.widgets.tailor_room import room_picture
+                from gui.widgets.tailor_room import room_layers
 
-                loader.room.emit(room_picture(index))
+                loader.room.emit(make_room(room_layers(index), self.camera))
             except RuntimeError:
                 pass
             except Exception:
@@ -501,8 +502,8 @@ class TailorScreen(QtWidgets.QWidget):
         threading.Thread(target=run, daemon=True).start()
 
     def _room_drawn(self, room):
-        self.room = room
-        self._send_backdrop()
+        self.shop, self.drawn = room, True
+        self.shop_drawn.emit()
 
     def _loaded(self, result):
         from gui.widgets.scene_render import pil_to_qimage
@@ -877,28 +878,11 @@ class TailorScreen(QtWidgets.QWidget):
         if placed is not None:
             self._hits.append((self._box(placed, screen), key))
 
-    def _send_backdrop(self):
-        if self.width() <= 0 or self.height() <= 0:
-            return
-        # RGBA byte order: the 3D view uploads the picture as it is (ARGB32 would swap red and blue)
-        image = QtGui.QImage(self.size(), QtGui.QImage.Format.Format_RGBA8888_Premultiplied)
-        image.fill(QtGui.QColor(30, 18, 24))
-        if self.room is not None:
-            painter = QtGui.QPainter(image)
-            painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
-            # the camera's view is as high as the window; a wider window than the picture shows it grown
-            grow = max(self.height() / self.room.height(), self.width() / self.room.width())
-            w, h = self.room.width() * grow, self.room.height() * grow
-            painter.drawImage(QtCore.QRectF((self.width() - w) / 2, (self.height() - h) / 2, w, h), self.room)
-            painter.end()
-        self.backdrop.emit(image)
-
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._main_still = None  # the panels stretch to the new size
         if self.ready:
             self._tick()
-        self._send_backdrop()
 
     def paintEvent(self, _event):
         painter = QtGui.QPainter(self)
@@ -906,6 +890,7 @@ class TailorScreen(QtWidgets.QWidget):
         painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
         self._hits = []
         if not self.ready:
+            painter.fillRect(self.rect(), QtGui.QColor(30, 18, 24))
             painter.setPen(TEXT)
             painter.drawText(self.rect(), QtCore.Qt.AlignmentFlag.AlignCenter, tr("Opening the tailor..."))
             return
@@ -1320,12 +1305,17 @@ class TailorScreen(QtWidgets.QWidget):
         if self._drag_wheel:
             self._wheel_to(point)
             return
+        if event.buttons():
+            event.ignore()  # a drag on the 3D view behind
+            return
         hover = self._hit_at(point)
         if hover != self.hover:
             self.hover = hover
             self.update()
 
     def mouseReleaseEvent(self, event):
+        if not self._drag_wheel:
+            event.ignore()
         self._drag_wheel = False
 
     def keyPressEvent(self, event):
@@ -1363,7 +1353,7 @@ class TailorScreen(QtWidgets.QWidget):
     def mousePressEvent(self, event):
         key = self._hit_at(event.position())
         if key is None:
-            event.ignore()  # the 3D view behind turns the character
+            event.ignore()  # the 3D view behind turns the character and moves the camera
             return
         kind, value = key
         if kind == "dye_share":
