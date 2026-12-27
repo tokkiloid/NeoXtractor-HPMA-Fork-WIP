@@ -337,7 +337,8 @@ def _scan(pack, options, signals):
                         if path.lower().startswith(prefix):
                             paths.append(path)
         # Files are read through an index of the game's packs, but its whole-game file list is never built
-        payload, error = (PackIndex(game, options), anim_library.scan(dict.fromkeys(paths)), pack), ""
+        index = PackIndex(game, options)
+        payload, error = (index, anim_library.scan(dict.fromkeys(paths), index), pack), ""
     except Exception as exc:
         payload, error = None, str(exc)
     try:

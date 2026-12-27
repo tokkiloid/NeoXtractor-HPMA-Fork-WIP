@@ -12,7 +12,10 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from core.npk.game_xml import reader
+
 B = "\\"
+SKELETON_FILE = re.compile(rb'<SkeletonFile>\s*<FileName Value="([^"]+)"')
 CHARACTER_MODELS = {
     "model\\character\\male": "model\\character\\male\\nanzhu001\\nanzhu001_fenli.gim",
     "model\\character\\female": "model\\character\\female\\nvzhu004\\nvzhu004_fenli.gim",
@@ -73,12 +76,16 @@ def category_of(parent: str) -> str:
     )
 
 
-def scan(paths) -> list[Group]:
-    """Groups for every animations_ folder in a list of game paths."""
+def scan(paths, index=None) -> list[Group]:
+    """
+    Groups for every animations_ folder in a list of game paths. With index (a PackIndex), clips without movement data
+    are left out, and a model may come from a folder nearby.
+    """
     gims: dict[str, list[str]] = {}
     skeletons = set()
     groups: dict[str, Group] = {}
     clips: dict[str, set] = {}
+    with_data: dict[str, set] = {}
     for path in paths:
         lower = path.lower()
         if lower.endswith(".gim"):
@@ -94,16 +101,41 @@ def scan(paths) -> list[Group]:
                 parent = folder.rsplit(B, 1)[0]
                 stem = folder.rsplit(B, 1)[-1][len("animations_") :]
                 groups[key] = Group(folder, parent, f"{parent}{B}{stem}.skeleton", category_of(parent))
-                clips[key] = set()
+                clips[key], with_data[key] = set(), set()
             clips[key].add(name.rsplit(".", 1)[0])
+            if lower.endswith(".rawanimation"):
+                with_data[key].add(lower.rsplit(B, 1)[1].rsplit(".", 1)[0])
     result = []
     for key, group in groups.items():
-        group.clips = sorted(clips[key], key=str.lower)
+        names = clips[key]
+        if index is not None:
+            names = {n for n in names if n.lower() in with_data[key] or _has_shared_data(index, group.folder, n)}
+            if not names:
+                continue
+        group.clips = sorted(names, key=str.lower)
         group.models = sorted(gims.get(group.parent.lower(), []), key=str.lower)
+        if index is not None and not group.models:
+            group.models = _models_nearby(index, group, gims)
         group.default_model = pick_model(group)
         result.append(group)
     result.sort(key=lambda g: (g.category != "Player character", g.category, g.label.lower()))
     return result
+
+
+def _models_nearby(index, group: Group, gims) -> list[str]:
+    """The .gim files under the folder above a group's that name its skeleton."""
+    from core.npk import neox_anim
+
+    read, found = reader(index), []
+    above = group.parent.lower().rpartition(B)[0] + B
+    for folder in sorted(f for f in gims if (f + B).startswith(above)):
+        for gim in gims[folder]:
+            named = SKELETON_FILE.search(read(gim) or b"")
+            if named:
+                skeleton = neox_anim._join(gim.rsplit(B, 1)[0], named[1].decode("utf-8", "replace"))
+                if skeleton.lower() == group.skeleton.lower():
+                    found.append(gim)
+    return found
 
 
 def pick_model(group: Group) -> str | None:
@@ -126,26 +158,43 @@ def bone_key(name: str) -> str:
     return name.strip().replace(" ", "_").strip("_").lower()  # "bip001 head " loads as bip001_head_ from a mesh
 
 
+def _shared_data(read, folder: str, name: str) -> str | None:
+    """The data file a clip's .animation points to, or None."""
+    import xml.etree.ElementTree as ET
+    from core.npk import neox_anim
+
+    descriptor = read(f"{folder}{B}{name}.animation")
+    if descriptor is None:
+        return None
+    try:
+        dependency = ET.fromstring(descriptor).find(".//Dependency/FileName")
+    except ET.ParseError:
+        return None
+    if dependency is None or not dependency.get("Value"):
+        return None
+    return neox_anim._join(folder, dependency.get("Value"))
+
+
+def _has_shared_data(index, folder: str, name: str) -> bool:
+    """Whether a clip without a data file of its own points to another clip's that is there."""
+    path = _shared_data(reader(index), folder, name)
+    if path is None or path.lower() == f"{folder}{B}{name}.rawanimation".lower():
+        return False
+    return index.locate(path) is not None
+
+
 def read_animation_data(read, folder: str, name: str) -> tuple[str, bytes]:
     """
     (path, bytes) of a clip's .rawanimation: next to its .animation, or wherever the .animation's dependency
     points (some clips share data stored elsewhere). Raises FileNotFoundError when neither is there.
     """
-    import xml.etree.ElementTree as ET
-    from core.npk import neox_anim
-
     raw_path = f"{folder}{B}{name}.rawanimation"
     data = read(raw_path)
     if data is None:
-        descriptor = read(f"{folder}{B}{name}.animation")
-        if descriptor is not None:
-            try:
-                dependency = ET.fromstring(descriptor).find(".//Dependency/FileName")
-                if dependency is not None and dependency.get("Value"):
-                    raw_path = neox_anim._join(folder, dependency.get("Value"))
-                    data = read(raw_path)
-            except ET.ParseError:
-                data = None
+        shared = _shared_data(read, folder, name)
+        if shared is not None:
+            raw_path = shared
+            data = read(raw_path)
     if data is None:
         raise FileNotFoundError(f"{name}: animation data not found")
     return raw_path, data
