@@ -216,7 +216,8 @@ class PackedIndex(PackIndex):
 
 
 # Helper geometry that ships with stages but is not meant to be seen.
-HIDDEN_NAME = re.compile(r'(?:^|[_\\])(?:col|collision|xunlu|navmesh|nav)(?:[_\d.]|$)', re.I)
+HIDDEN_NAME = re.compile(r'(?:^|[_\\])(?:col|collision|xunlu|navmesh|nav)(?:[_\d.]|$)|pengzhuang', re.I)
+SWITCHED_OFF = 1  # the bit of a placed model's Flag that keeps it from being drawn
 
 # NeoX is left-handed (Y up, +Z forward); glTF is right-handed. Mirroring X keeps +Z forward.
 MIRROR = np.diag([-1.0, 1.0, 1.0])
@@ -244,9 +245,8 @@ def placement_matrix(model) -> np.ndarray:
     return matrix
 
 
-def parse_scene(data: bytes):
-    """Return (file list, placements) where each placement is (name, asset path, world matrix)."""
-    root = ET.fromstring(data)
+def placed_models(root):
+    """(file list, [(<model>, asset path, world matrix)]) of a scene."""
     files = {}
     for element in root.iter():
         match = re.fullmatch(r'File_(\d+)', element.tag)
@@ -260,13 +260,38 @@ def parse_scene(data: bytes):
                 matrix = parent_matrix @ placement_matrix(child)
                 path = files.get(int(child.get('FilePathIndex', -1)))
                 if path:
-                    placements.append((child.get('Name') or Path(path).stem, path, matrix))
+                    placements.append((child, path, matrix))
                 visit(child, matrix)
             else:
                 visit(child, parent_matrix)
 
     visit(root, np.eye(4))
     return files, placements
+
+
+def _placed_name(model, path: str) -> str:
+    return model.get('Name') or Path(path).stem
+
+
+def is_helper(index, model, path: str) -> bool:
+    """Whether a placed model is a collision or navigation shape: named so, or switched off and without a texture."""
+    if HIDDEN_NAME.search(_placed_name(model, path)) or HIDDEN_NAME.search(Path(path).stem):
+        return True
+    if not int(model.get('Flag') or 0) & SWITCHED_OFF:
+        return False
+    found = index.read(path)
+    try:
+        gim = ET.fromstring(found[0]) if found else None
+    except ET.ParseError:
+        gim = None
+    slots = material_slots(index, path, gim)[1]
+    return bool(slots) and not any(slot['texture'] for slot in slots)
+
+
+def parse_scene(data: bytes):
+    """Return (file list, placements) where each placement is (name, asset path, world matrix)."""
+    files, placements = placed_models(ET.fromstring(data))
+    return files, [(_placed_name(model, path), path, matrix) for model, path, matrix in placements]
 
 
 def _texture_extension(data: bytes) -> str:
@@ -507,7 +532,7 @@ class StageExporter:
         found = self.index.read(scene_path)
         if found is None:
             raise FileNotFoundError(f'Scene not found: {scene_path}')
-        _files, placements = parse_scene(found[0])
+        _files, placements = placed_models(ET.fromstring(found[0]))
         stage = Path(scene_path).stem
         folder = Path(out_dir) / stage
         folder.mkdir(parents=True, exist_ok=True)
@@ -530,13 +555,14 @@ class StageExporter:
         mesh_cache: dict[str, int | None] = {}
         caches = ({}, {})
         skipped = 0
-        for number, (name, path, matrix) in enumerate(placements):
+        for number, (element, path, matrix) in enumerate(placements):
+            name = _placed_name(element, path)
             if self.cancelled():
                 raise InterruptedError('Stage export cancelled')
             self.progress(f'Exporting {stage}: {name}', number, len(placements))
             if not path.endswith('.gim'):
                 continue
-            if not self.include_hidden and (HIDDEN_NAME.search(name) or HIDDEN_NAME.search(Path(path).stem)):
+            if not self.include_hidden and is_helper(self.index, element, path):
                 skipped += 1
                 continue
             if path not in mesh_cache:
@@ -692,15 +718,16 @@ class StageLoader:
 
     def load_data(self, data: bytes, stage: str) -> list[dict]:
         """Like load, for a scene file's own bytes (a scene picked in the file list); stage names the progress."""
-        _files, placements = parse_scene(data)
+        _files, placements = placed_models(ET.fromstring(data))
         objects = []
-        for number, (name, path, matrix) in enumerate(placements):
+        for number, (element, path, matrix) in enumerate(placements):
+            name = _placed_name(element, path)
             if self.cancelled():
                 raise InterruptedError('Stage loading cancelled')
             self.progress(f'Loading {stage}: {name}', number, len(placements))
             if not path.endswith('.gim'):
                 continue
-            if not self.include_hidden and (HIDDEN_NAME.search(name) or HIDDEN_NAME.search(Path(path).stem)):
+            if not self.include_hidden and is_helper(self.index, element, path):
                 continue
             model = self.model(path)
             if model is None:
