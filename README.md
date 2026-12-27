@@ -113,8 +113,8 @@ closing and opening it again is quick.
   as PNGs beside the other textures: a 3D program can't play it on its own, but you can rebuild it from them.
 - **Save texture** saves the baked face, eye, eyebrow and hair textures, or the makeup on its own as see-through
   PNGs. **Add to Scene Viewer** sends the character there.
-- **Settings → Main Character Creator Language / 主角形象设计语言** shows the Creator in English or Simplified
-  Chinese (close and reopen it to change). The rest of NeoXtractor is in English.
+- **Settings → Main Character Creator Language / 主角形象设计语言** shows the Creator in English, Simplified
+  or Traditional Chinese (close and reopen it to change). The rest of NeoXtractor is in English.
 
 ### Scene Viewer
 

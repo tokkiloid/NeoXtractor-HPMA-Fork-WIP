@@ -401,11 +401,11 @@ def item_text(combo, row: int) -> str:
 
 # The game's fonts (res\\ui\\font, the Documents patch layer first), read from the install, never copied: by file, in
 # order per role (their internal names can be Chinese even though the Latin letters are the game's own).
-GAME_FONT_FILES = {
+GAME_FONT_FILES = {  # these have the Traditional Chinese characters too
     "title": ("uifont_en_title_2.ttf", "uifont_en_title.ttf"),
     "body": ("uifont_en.ttf", "uifont_en_title.ttf"),
 }
-CHINESE_FONT_FILES = {
+SIMPLIFIED_FONT_FILES = {
     "title": ("uifont_cn_title_2.ttf", "uifont_cn_title.ttf", "uifont_cn.ttf", "uifont.ttf"),
     "body": ("uifont_cn.ttf", "uifont.ttf"),
 }
@@ -426,7 +426,7 @@ def game_fonts(game) -> dict[str, str]:
     _GAME_FONTS.clear()
     # every layer: the game folder is <install>\Documents when an archive was opened from the patch copy
     folders = [os.path.join(str(layer), "res", "ui", "font") for layer in game_layers(game)]
-    for role, names in (GAME_FONT_FILES if current() == "en" else CHINESE_FONT_FILES).items():
+    for role, names in (SIMPLIFIED_FONT_FILES if current() == "zh_CN" else GAME_FONT_FILES).items():
         for name in names:
             path = next((os.path.join(f, name) for f in folders if os.path.isfile(os.path.join(f, name))), None)
             if path is None:

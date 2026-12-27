@@ -419,12 +419,14 @@ def local_name(tables, item, stem: str = "") -> str | None:
     if language.current() == "en":
         return None
     key = item.get("name") if isinstance(item, dict) else item
-    try:
-        row = tables.keyed_rows("item_text_os_cn").get(key)
-    except Exception:
-        get_logger().debug("Could not read the Chinese names", exc_info=True)
-        return None
-    name = str(row.get("text_cn") or "").strip() if isinstance(row, dict) else ""
+    name = language.game_names().get(key, "")
+    if not name:
+        try:
+            row = tables.keyed_rows("item_text_os_cn").get(key)
+        except Exception:
+            get_logger().debug("Could not read the Chinese names", exc_info=True)
+            return None
+        name = str(row.get("text_cn") or "").strip() if isinstance(row, dict) else ""
     if not name or name.lower() in ("null!", "null", "n/a"):
         return None
     return f"{name}  ·  {stem}" if stem else name
@@ -452,7 +454,8 @@ def tag_names(tables) -> dict:
                     wanted.update(str(t) for t in (row.get("item_tags") or ()))
         except Exception:
             get_logger().debug("Could not read the item tags", exc_info=True)
-        names = {}
+        own = language.game_names()
+        names = {tag: own[tag] for tag in wanted if tag in own}
         english = [(table, "text_en") for table in TAG_TEXT_TABLES]
         chinese = [(table.replace("_os_en", "_os_cn"), "text_cn") for table in TAG_TEXT_TABLES]
         for table, field in (english if language.current() == "en" else chinese + english):

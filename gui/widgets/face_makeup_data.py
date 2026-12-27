@@ -2964,6 +2964,7 @@ def _ui_texts(library) -> dict:
                 if rows:
                     texts.update({k: r["text_cn"] for k, r in rows.items() if isinstance(r, dict) and r.get("text_cn")})
                     break
+            texts.update(language.game_names())
         _UI_TEXTS.clear()
         _UI_TEXTS[key] = texts
     return _UI_TEXTS[key]

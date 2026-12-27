@@ -444,13 +444,6 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
                 )
         self.stage_actions.triggered.connect(self._stage_picked)
         self.own_app = QtWidgets.QApplication.instance().property("creator_app")  # creator_app.App, or None
-        if self.own_app is not None:  # NeoXtractor has the language in its settings
-            popover.addSeparator()
-            for code, name in language.LANGUAGES.items():
-                if code != language.current():
-                    popover.addAction(name).triggered.connect(
-                        lambda _checked=False, code=code: self.own_app.use_language(code)
-                    )
         options.setMenu(popover)
         bar.addWidget(options)
 
@@ -2853,8 +2846,8 @@ class FaceMakeupDialog(CharacterParts, CreatorPoses, CreatorEffects, QtWidgets.Q
                 break
             size -= 1
         self.panel_title.setStyleSheet(f"font-size: {size}px;")
-        # the Chinese face is not as tall as the English one: the list starts at the same place
-        self.panel_title.setMinimumHeight(0 if language.current() == "en" else tuned(58))
+        # the Simplified Chinese face is not as tall as the other: the list starts at the same place
+        self.panel_title.setMinimumHeight(tuned(58) if language.current() == "zh_CN" else 0)
 
     def resizeEvent(self, event):
         self._scale_timer.start()

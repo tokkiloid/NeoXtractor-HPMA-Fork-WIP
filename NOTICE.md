@@ -49,7 +49,8 @@ The branch starts from NeoXtractor commit `e9b3cdb` (19 April 2026) and adds the
   `scene_body.py`, `core/mesh_converter/body_size.py`, `rig_fit.py`, `moved_clip.py`); outfit and pose effects (`core/npk/sfx_effects.py`, `sfx_particles.py`,
   `effect_shading.py`, `gui/widgets/effect_render.py`, `creator_effects.py`); character shading
   (`core/npk/cartoon_shading.py`, `gui/widgets/cartoon_render.py`: our own shaders, written to match the game's
-  look); its Chinese texts (`core/language.py`, `language_zh.py`); character and animation exports
+  look); its Chinese texts (`core/language.py`, `language_zh.py`, `language_zh_tw.py`; the
+  item names in `data/creator/language/zh_TW.json.gz` are the game's own); character and animation exports
   (`core/mesh_converter/*`, including the MME / ray-mmd materials in `mme_toon.py`,
   `mme_flow.py`, `mme_lens.py` and
   `ray_common.py`, and `gui/widgets/character_*`); the file list as folders (`gui/widgets/folder_view.py`); the
